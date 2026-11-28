@@ -51,7 +51,6 @@ from .sections import (
     entry_routes_section,
     evidence_snapshot,
     exits_section,
-    free_transpositions_section,
     gap_section,
     openings_section,
     overview,
@@ -64,6 +63,8 @@ from .sections import (
     strengths_section,
     summary_critical_engine_section,
     summary_edge_section,
+    summary_transposition_warnings_section,
+    transpositions_section,
     vulnerabilities_section,
 )
 from .tables import chapter_table, engine_cell, leading_entries, summary_own_priorities
@@ -218,12 +219,12 @@ def chapter_page(
         *([('alternatives', 'Alternatives')] if alternatives else []),
         ('edge', 'Where your edge comes from'),
         ('exits', 'Where preparation ends'),
-        ('free-transpositions', 'Free transpositions'),
         ('common-positions', 'Most common positions'),
         ('openings', 'Openings reached'),
         ('vulnerabilities', 'Vulnerabilities'),
         ('strengths', 'Strengths'),
         ('engine', 'Engine view'),
+        ('transpositions', 'Transpositions'),
         ('gaps', 'Equivalent gap reach'),
         ('prepared-depth', 'Prepared-depth distribution'),
         ('spread', 'Branch score spread'),
@@ -334,18 +335,6 @@ def chapter_page(
         vulnerabilities.get(cid), refs, chapter_top, level='##', anchor=f'{anchor}-edge', detailed=False
     ) or section('## Where your edge comes from', f'{anchor}-edge') + ['Edge ledger pending.', '']
     text += exits_section(char, refs, max(chapter_top, 10), level='##', anchor=f'{anchor}-exits')
-    free = free_transpositions_section(
-        bundle.get('vulnerabilities', {}).get('overall'),
-        refs,
-        chapter_top,
-        level='##',
-        anchor=f'{anchor}-free-transpositions',
-        chapter=cid,
-    )
-    text += free or section('## Free transpositions', f'{anchor}-free-transpositions') + [
-        'No well-sampled unprepared reply in this chapter has a move back into your preparation.',
-        '',
-    ]
     text += common_positions_for_scope(
         char or {'id': cid}, refs, position_top, level='##', anchor=f'{anchor}-common-positions'
     )
@@ -365,6 +354,13 @@ def chapter_page(
     text += engine_section(bundle, refs, chapter_top, level='##', anchor=f'{anchor}-engine', scope_id=cid) or section(
         '## Engine view', f'{anchor}-engine'
     ) + ['Engine analysis pending.', '']
+    trans = transpositions_section(
+        bundle, refs, chapter_top, level='##', anchor=f'{anchor}-transpositions', chapter=cid
+    )
+    text += trans or section('## Transpositions', f'{anchor}-transpositions') + [
+        'No transpositions, free transpositions, or study warnings in this chapter.',
+        '',
+    ]
     text += gap_section(char, level='##', refs=refs, top=chapter_top, anchor=f'{anchor}-gaps')
     text += depth_section(preparation.get(cid), level='##', anchor=f'{anchor}-prepared-depth')
     text += branch_spread_section(char, level='##', anchor=f'{anchor}-spread') or section(
@@ -373,26 +369,6 @@ def chapter_page(
     text += character_section(char, refs, chapter_top, level='##', anchor=f'{anchor}-character') or section(
         '## Preparation, replies, and resulting positions', f'{anchor}-character'
     ) + ['Character analysis pending.', '']
-    transitions = [
-        t
-        for t in r.get('chapter_transitions', [])
-        if t['source_id'] == cid and t.get('conditional_probability') is not None and t['conditional_probability'] > 0
-    ]
-    if transitions:
-        text += [
-            '**Chapters reached after entering this one**',
-            '',
-            'The chance of reaching each chapter at or after entering this one, including a shared entry. '
-            'Rows overlap.',
-            '',
-        ]
-        text += table(
-            ['Destination', 'Conditional probability'],
-            [
-                [refs.label(t['destination_id'], True), percentage(t['conditional_probability'])]
-                for t in sorted(transitions, key=lambda t: t['conditional_probability'], reverse=True)[:5]
-            ],
-        )
     text += entry_routes_section(chapter, preparation.get(cid), refs)
     return text
 
@@ -459,9 +435,6 @@ def full_report(
         text += alternatives_section(r, refs)
         text += edge_section(b.get('vulnerabilities', {}).get('overall'), refs, top, anchor=f'{color}-edge')
         text += exits_section(characters.get('overall'), refs, top, anchor=f'{color}-exits')
-        text += free_transpositions_section(
-            b.get('vulnerabilities', {}).get('overall'), refs, top, anchor=f'{color}-free-transpositions'
-        )
         text += common_positions_section([b], position_top)
         text += openings_section(b, refs)
         text += vulnerabilities_section(b.get('vulnerabilities', {}).get('overall'), refs, top)
@@ -473,6 +446,7 @@ def full_report(
             sparse_threshold=r['manifest']['sparse_threshold'],
         )
         text += engine_section(b, refs, top, anchor=f'{color}-engine')
+        text += transpositions_section(b, refs, top, anchor=f'{color}-transpositions')
         text += effort_section(b, refs, top, anchor=f'{color}-effort')
         text += coverage_section(b, refs, top, anchor=f'{color}-coverage')
         text += gap_section(characters.get('overall'), refs=refs, top=top)
@@ -687,6 +661,7 @@ def summary_report(
                 '</details>',
                 '',
             ]
+        text += summary_transposition_warnings_section(b, refs)
         if replies:
             text += [
                 '<details>',

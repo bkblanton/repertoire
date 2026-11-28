@@ -22,13 +22,14 @@ A few rules hold throughout:
   - [Alternatives](#alternatives)
   - [Prepared depth](#prepared-depth)
   - [Where preparation ends](#where-preparation-ends)
-  - [Free transpositions](#free-transpositions)
   - [Gaps](#gaps)
   - [Score spread and outcome volatility](#score-spread-and-outcome-volatility)
   - [Reuse, reply variety and position profiles](#reuse-reply-variety-and-position-profiles)
   - [Effort and value](#effort-and-value)
   - [Coverage goal](#coverage-goal)
   - [Engine view](#engine-view)
+  - [Transpositions](#transpositions)
+    - [Free transpositions](#free-transpositions)
   - [Opening names](#opening-names)
   - [Opponent ratings](#opponent-ratings)
   - [Correlations](#correlations)
@@ -48,9 +49,9 @@ Collapsed sections follow: where your edge comes from, the most common positions
 
 ### The full report, chapter and opening pages
 
-`reports/report.md` holds the detail for both colors: chapter tables, alternatives, where the edge comes from, exit points, free transpositions, positions, openings, vulnerabilities, strengths, the engine view, effort and value, gap priorities, depth distributions, correlations, and the glossary (*Definitions and evidence*). Tables state their main caveat in one sentence and link to the glossary instead of repeating it.
+`reports/report.md` holds the detail for both colors: chapter tables, alternatives, where the edge comes from, exit points, positions, openings, vulnerabilities, strengths, the engine view, transpositions (including free transpositions and study consistency warnings), effort and value, gap priorities, depth distributions, correlations, and the glossary (*Definitions and evidence*). Tables state their main caveat in one sentence and link to the glossary instead of repeating it.
 
-Each chapter has its own page in `reports/chapters/` (`W1.md`, `W2.md`, ... and `B1.md`, `B2.md`, ...). It opens with a table of the chapter's headline figures and a short list of its opponents, preparation, gaps and evidence, then shows where the chapter starts, how its first moves compare where they compete with another chapter's, where its edge comes from, its exit points, free transpositions, positions, openings reached, vulnerabilities, strengths, its engine view, gaps, depth, and every entry position and route. It links to the neighboring chapters and to the chapter on Lichess. `reports/openings/white.md` and `black.md` hold the evidence for each opening.
+Each chapter has its own page in `reports/chapters/` (`W1.md`, `W2.md`, ... and `B1.md`, `B2.md`, ...). It opens with a table of the chapter's headline figures and a short list of its opponents, preparation, gaps and evidence, then shows where the chapter starts, how its first moves compare where they compete with another chapter's, where its edge comes from, its exit points, positions, openings reached, vulnerabilities, strengths, its engine view, transpositions, gaps, depth, and every entry position and route. It links to the neighboring chapters and to the chapter on Lichess. `reports/openings/white.md` and `black.md` hold the evidence for each opening.
 
 ### Columns
 
@@ -164,7 +165,16 @@ The **prepared-depth distribution** in the full report shows the probability of 
 
 A position where many games leave through many rare replies, such as a chapter that ends one move early, appears as one row instead of dozens of 1% reply rows.
 
-### Free transpositions
+### Transpositions
+
+Where lines meet across the repertoire:
+
+- **Transposition hubs:** prepared positions reached by multiple distinct move orders, ranked by reach arriving outside the primary route, alongside how many downstream own moves are reused.
+- **Cross-chapter transpositions:** how often games entering one chapter reach another chapter (including shared entries).
+- **Prepared transpositions:** non-primary own moves that transpose into existing preparation, scored against the database score before that move and split into the move part and your preparation after the target, ranked by reach-weighted impact.
+- **Study consistency warnings:** transposition comment warnings (unmatched transposition leaves, own-turn leaves whose targets have no recorded replies, or bare transposition comments with lines continuing under them) and redundant transpositional lines where multiple move orders continue recording moves after converging.
+
+#### Free transpositions
 
 Preparation ends at an unprepared reply, and the reports score that game with the reply's row in the parent table: the database result of every game after it, whatever you played next. Sometimes one of your legal moves from there reaches a position you have prepared, so you could continue your preparation. The full report lists these replies, and each chapter page lists the ones that leave that chapter.
 

@@ -1059,30 +1059,8 @@ def change_cell(row: JsonObject) -> str:
     )
 
 
-def free_transpositions_section(
-    scope: JsonObject | None,
-    refs: Chapters,
-    top: int,
-    level: str = '###',
-    anchor: str | None = None,
-    chapter: str | None = None,
-) -> list[str]:
-    """Unprepared replies after which one of your moves reaches prepared positions; on a chapter page, the
-    replies that leave that chapter."""
-    rows = [r for r in (scope or {}).get('free_transpositions', []) if not r.get('sparse')]
-    if chapter is not None:
-        rows = [r for r in rows if chapter in (r.get('chapter_attribution') or {}).get('context_ids', [])]
-    if not rows:
-        return []
-    text = [
-        *section(f'{level} Free transpositions', anchor),
-        'Unprepared replies after which one of your moves reaches a position you have prepared. Change is your '
-        'score there minus the database score after the reply, which is how the reports count these games now; it '
-        'splits into the move and your preparation after it. The comparison is with average play after the reply, '
-        'not your best move there, so a negative change is a reason not to transpose and a positive one only '
-        f'says it beats average play. {about("free-transpositions")}.',
-        '',
-    ]
+def _free_transpositions_tables(rows: Sequence[JsonObject], refs: Chapters, top: int) -> list[str]:
+    text: list[str] = []
     for raise_score, name in ((True, 'Transposing raises your score'), (False, 'Transposing lowers your score')):
         shown = [r for r in rows if (r['change_pp'] > 0) == raise_score][:top]
         if not shown:
@@ -1105,6 +1083,357 @@ def free_transpositions_section(
             ),
         ]
     return text
+
+
+def free_transpositions_section(
+    scope: JsonObject | None,
+    refs: Chapters,
+    top: int,
+    level: str = '###',
+    anchor: str | None = None,
+    chapter: str | None = None,
+) -> list[str]:
+    """Unprepared replies after which one of your moves reaches prepared positions; on a chapter page, the
+    replies that leave that chapter."""
+    rows = [r for r in (scope or {}).get('free_transpositions', []) if not r.get('sparse')]
+    if chapter is not None:
+        rows = [r for r in rows if chapter in (r.get('chapter_attribution') or {}).get('context_ids', [])]
+    if not rows:
+        return []
+    return [
+        *section(f'{level} Free transpositions', anchor),
+        'Unprepared replies after which one of your moves reaches a position you have prepared. Change is your '
+        'score there minus the database score after the reply, which is how the reports count these games now; it '
+        'splits into the move and your preparation after it. The comparison is with average play after the reply, '
+        'not your best move there, so a negative change is a reason not to transpose and a positive one only '
+        f'says it beats average play. {about("free-transpositions")}.',
+        '',
+        *_free_transpositions_tables(rows, refs, top),
+    ]
+
+
+def _prepared_transposes_to_cell(row: JsonObject, refs: Chapters) -> str:
+    chapters = refs.chapter_sources({'chapter_attribution': {'source_ids': row['target_chapters']}})
+    link = linked_line(row['target_line'], row['target'], refs.color)
+    loss = (row.get('engine') or {}).get('loss_pp')
+    engine = '' if loss is None else f'<br>engine loss {score_points(loss)}'
+    return f'{link}<br>to {chapters}{engine}'
+
+
+def _prepared_change_cell(row: JsonObject) -> str:
+    text = (
+        score_points(row['change_pp'], signed=True)
+        + f"<br>Move {score_points(row['move_change_pp'], signed=True)}, "
+        + f"prep {score_points(row['preparation_change_pp'], signed=True)}"
+    )
+    if row.get('local_gain_interval_pp'):
+        text += '<br>95%: ' + interval_cell(row['local_gain_interval_pp'])
+    return text
+
+
+def _comment_warning_issue(row: JsonObject, refs: Chapters) -> str:
+    reason = row['reason']
+    if reason == 'no_match':
+        return 'No other line reaches this position'
+    if reason == 'unanswered_target':
+        others = refs.chapter_sources({'chapter_attribution': {'source_ids': row.get('other_chapters', [])}})
+        return 'Other occurrence also ends without a reply' + ('' if others == 'None' else f' ({others})')
+    if reason == 'continues_after_comment':
+        moves = ', '.join(escape(m) for m in row.get('continuing_moves', []))
+        base = (
+            f'Lines continue after transposition comment ({moves})'
+            if moves
+            else 'Lines continue after transposition comment'
+        )
+        notes = {
+            'covered': 'already covered elsewhere (safe to prune)',
+            'partial': 'partly unique to this branch (check before pruning)',
+            'unique': 'unique to this branch (likely a stray comment)',
+        }
+        note = notes.get(row.get('continuation_coverage') or '')
+        return f'{base}; {note}' if note else base
+    return escape(reason)
+
+
+def _comment_warnings_table(rows: Sequence[JsonObject], refs: Chapters) -> list[str]:
+    return table(
+        ['Line', 'Chapter', 'Comment', 'Issue'],
+        [
+            [
+                linked_line(r['line'], r['position'], refs.color),
+                refs.label(r['chapter']),
+                escape(r['comment']),
+                _comment_warning_issue(r, refs),
+            ]
+            for r in rows
+        ],
+    )
+
+
+def _redundant_lines_table(rows: Sequence[JsonObject], refs: Chapters) -> list[str]:
+    table_rows: list[list[Cell]] = []
+    for r in rows:
+        kind_label = 'own-move conflict' if r.get('has_conflict') else f"{escape(r['relation'])} ({r['turn']} turn)"
+        branches = [
+            f"{refs.label(b['chapter'])}: {linked_line(b['line'], r['position'], refs.color)} → "
+            f"{', '.join(escape(m) for m in b['next_moves'])} ({b['depth']} plies, {b['moves']} moves)"
+            for b in r['branches']
+        ]
+        table_rows.append(
+            [
+                refs.position_cell(r),
+                kind_label,
+                f"{r['redundant_moves']:,}",
+                '<br>'.join(branches),
+            ]
+        )
+    return table(['Position', 'Kind', 'Redundant moves', 'Continuing branches'], table_rows)
+
+
+def transpositions_section(
+    bundle: Bundle,
+    refs: Chapters,
+    top: int,
+    level: str = '###',
+    anchor: str | None = None,
+    chapter: str | None = None,
+) -> list[str]:
+    """Transposition hubs, cross-chapter flows, prepared and free transpositions, and study warnings."""
+    report = bundle['report']
+    color = report['color']
+    anchor = anchor or f'{color}-transpositions'
+    sub = level + '#'
+    scoped_refs = refs.for_scope(chapter or 'overall')
+    vuln_overall = (bundle.get('vulnerabilities') or {}).get('overall') or {}
+    trans = vuln_overall.get('transpositions') or {}
+
+    parts: list[str] = []
+
+    # 1. Transposition hubs
+    hubs = trans.get('hubs', [])
+    if chapter is not None:
+        hubs = [h for h in hubs if chapter in h.get('chapters', [])]
+    hubs = hubs[:top]
+    if hubs:
+        parts += [
+            *section(f'{sub} Transposition hubs', f'{anchor}-hubs'),
+            'Prepared positions reached by more than one move order, ranked by reach arriving outside the most common '
+            'route.',
+            '',
+            *table(
+                [
+                    'Position',
+                    'Chapter source',
+                    'Total reach',
+                    'Incoming routes',
+                    'Reused own moves',
+                    'Repertoire score',
+                ],
+                [
+                    [
+                        scoped_refs.position_cell(h),
+                        scoped_refs.sources(
+                            {'position': h['position'], 'chapter_attribution': {'source_ids': h['chapters']}}
+                        ),
+                        percentage(h['reach']) + f"<br>Extra {percentage(h['transposition_reach'])}",
+                        f"{h['incoming_routes']:,}",
+                        f"{h['reused_own_moves']:,}",
+                        percentage(h['repertoire_score'])
+                        + (
+                            f"<br>Delta {score_points(h['delta_pp'], signed=True)}" if h['delta_pp'] is not None else ''
+                        ),
+                    ]
+                    for h in hubs
+                ],
+            ),
+        ]
+
+    # 2. Cross-chapter transpositions
+    transitions = [t for t in report.get('chapter_transitions', []) if (t.get('joint_probability') or 0) > 0]
+    if chapter is None:
+        flows = sorted(transitions, key=lambda t: (-t['joint_probability'], t['source_id'], t['destination_id']))[:top]
+        if flows:
+            parts += [
+                *section(f'{sub} Cross-chapter transpositions', f'{anchor}-chapters'),
+                'How often games enter one chapter and later reach another chapter, including shared entries. '
+                'Rows overlap.',
+                '',
+                *table(
+                    ['Flow', 'Overall reach', 'Share of source'],
+                    [
+                        [
+                            f"{refs.label(t['source_id'], True)} → {refs.label(t['destination_id'], True)}",
+                            reach_cell(t['joint_probability']),
+                            percentage(t['conditional_probability']),
+                        ]
+                        for t in flows
+                    ],
+                ),
+            ]
+    else:
+        outgoing = sorted(
+            (t for t in transitions if t['source_id'] == chapter and (t.get('conditional_probability') or 0) > 0),
+            key=lambda t: (-t['conditional_probability'], t['destination_id']),
+        )[:top]
+        incoming = sorted(
+            (t for t in transitions if t['destination_id'] == chapter and (t.get('joint_probability') or 0) > 0),
+            key=lambda t: (-t['joint_probability'], t['source_id']),
+        )[:top]
+        if outgoing or incoming:
+            parts += section(f'{sub} Cross-chapter transpositions', f'{anchor}-chapters')
+            if outgoing:
+                parts += [
+                    '**Transposes into**',
+                    '',
+                    'The chance of reaching each chapter at or after entering this one, including a shared entry. '
+                    'Rows overlap.',
+                    '',
+                    *table(
+                        ['Destination', 'Conditional probability', 'Overall reach'],
+                        [
+                            [
+                                refs.label(t['destination_id'], True),
+                                percentage(t['conditional_probability']),
+                                percentage(t['joint_probability']),
+                            ]
+                            for t in outgoing
+                        ],
+                    ),
+                ]
+            if incoming:
+                parts += [
+                    '**Reached by transposition from**',
+                    '',
+                    'Earlier chapters whose games reach this chapter at or after entry. Rows overlap.',
+                    '',
+                    *table(
+                        ['Source chapter', 'Overall reach', 'Share of source'],
+                        [
+                            [
+                                refs.label(t['source_id'], True),
+                                reach_cell(t['joint_probability']),
+                                percentage(t['conditional_probability']),
+                            ]
+                            for t in incoming
+                        ],
+                    ),
+                ]
+
+    # 3. Prepared transpositions
+    prep_rows = [r for r in trans.get('prepared', []) if not r.get('sparse') and r.get('change_pp') is not None]
+    if chapter is not None:
+        prep_rows = [
+            r for r in prep_rows if chapter in r.get('source_chapters', []) or chapter in r.get('target_chapters', [])
+        ]
+    best_prep = sorted(
+        (r for r in prep_rows if r['change_pp'] > 0),
+        key=lambda r: (-(r['weighted_change_pp'] or 0.0), r['id']),
+    )[:top]
+    worst_prep = sorted(
+        (r for r in prep_rows if r['change_pp'] < 0),
+        key=lambda r: ((r['weighted_change_pp'] or 0.0), r['id']),
+    )[:top]
+    if best_prep or worst_prep:
+        parts += [
+            *section(f'{sub} Prepared transpositions', f'{anchor}-prepared'),
+            'Prepared own moves on non-primary routes that transpose into existing preparation, ranked by move reach '
+            'times the change over the database score before the move. Change splits into the move itself and your '
+            f'preparation after the target position. {about("transpositions")}.',
+            '',
+        ]
+        for heading_text, subset in (
+            ('Best prepared transpositions', best_prep),
+            ('Costly prepared transpositions', worst_prep),
+        ):
+            if not subset:
+                continue
+            parts += [
+                f'**{heading_text}**',
+                '',
+                *table(
+                    ['Transposing move', 'Chapter source', 'Move reach', 'Transposes to', 'Change'],
+                    [
+                        [
+                            scoped_refs.move_cell(r),
+                            scoped_refs.sources(r),
+                            reach_cell(r['reach']) + f"<br>Weighted {weighted(r['weighted_change_pp'], signed=True)}",
+                            _prepared_transposes_to_cell(r, scoped_refs),
+                            _prepared_change_cell(r),
+                        ]
+                        for r in subset
+                    ],
+                ),
+            ]
+
+    # 4. Free transpositions
+    parts += free_transpositions_section(vuln_overall, refs, top, level=sub, anchor=f'{anchor}-free', chapter=chapter)
+
+    # 5. Study consistency warnings
+    cw = trans.get('comment_warnings', [])
+    rl = trans.get('redundant_lines', [])
+    if chapter is not None:
+        cw = [r for r in cw if r['chapter'] == chapter]
+        rl = [r for r in rl if chapter in r.get('chapters', [])]
+    if cw or rl:
+        parts += [
+            *section(f'{sub} Study consistency warnings', f'{anchor}-issues'),
+            'Transposition comments and duplicated subtrees in the study PGN that may hide stale or conflicting moves. '
+            f'{about("transposition-issues")}.',
+            '',
+        ]
+        if cw:
+            parts += ['**Transposition comment warnings**', '', *_comment_warnings_table(cw, refs)]
+        if rl:
+            parts += ['**Redundant transpositional lines**', '', *_redundant_lines_table(rl, refs)]
+
+    if not parts:
+        return []
+
+    edge_scope = (
+        vuln_overall if chapter is None else scope_by_id(bundle.get('vulnerabilities'), 'chapters').get(chapter, {})
+    )
+    edge_ledger = edge_scope.get('edge') or {}
+    edge_anchor = f'{refs.anchor(chapter)}-edge' if chapter is not None else f'{color}-edge'
+    intro = (
+        'Where lines across your repertoire meet at the same position: transposition hubs, cross-chapter flows, '
+        'prepared transpositions, and unprepared replies that could transpose back.'
+    )
+    if edge_ledger.get('status') == Status.RESOLVED and edge_ledger.get('transpositions'):
+        intro += (
+            ' For how differing move-order frequencies shift your database score, see '
+            f'[where your edge comes from](#{edge_anchor}).'
+        )
+    intro += f' {about("transpositions")}.'
+    return [*section(f'{level} Transpositions', anchor), intro, '', *parts]
+
+
+def summary_transposition_warnings_section(bundle: Bundle, refs: Chapters, top: int = 5) -> list[str]:
+    """Collapsible summary of transposition comment warnings and redundant transpositional lines."""
+    trans = (bundle.get('vulnerabilities') or {}).get('overall', {}).get('transpositions') or {}
+    cw = trans.get('comment_warnings', [])
+    rl = trans.get('redundant_lines', [])
+    if not cw and not rl:
+        return []
+    color = bundle['report']['color']
+    total = len(cw) + len(rl)
+    counts = []
+    if cw:
+        counts.append(f'{len(cw)} comment warning' + ('' if len(cw) == 1 else 's'))
+    if rl:
+        counts.append(f'{len(rl)} redundant transpositional line' + ('' if len(rl) == 1 else 's'))
+    body: list[str] = [
+        '<details>',
+        f'<summary>Transposition warnings ({total})</summary>',
+        '',
+        f"{' and '.join(counts).capitalize()} found in your study PGN. {about('transposition-issues')}.",
+        '',
+    ]
+    if cw:
+        body += ['**Transposition comment warnings**', '', *_comment_warnings_table(cw[:top], refs)]
+    if rl:
+        body += ['**Redundant transpositional lines**', '', *_redundant_lines_table(rl[:top], refs)]
+    body += [f'[All transposition details and warnings](#{color}-transpositions-issues).', '', '</details>', '']
+    return body
 
 
 NO_EVALUATIONS = 'No engine evaluations yet: download the Lichess evaluation export and run `repertoire evals import`.'
@@ -1573,11 +1902,32 @@ STOP_LABELS = {
 }
 
 
-def option_chapters(option: JsonObject, refs: Chapters) -> str:
-    """The chapters recording a move, marked when only their side variations do."""
+def option_chapters(
+    option: JsonObject,
+    refs: Chapters,
+    canonical_path: Sequence[str] | None = None,
+    position: str | None = None,
+    show_all_routes: bool = False,
+) -> str:
+    """The chapters recording a move, marked when only their side variations do, plus order-sensitive routes."""
     ordered = sorted(option['chapters'], key=lambda cid: refs.entries.get(cid, (float('inf'),))[0])
     text = ', '.join(refs.label(cid) for cid in ordered)
-    return text + (' (side variation)' if option.get('sideline') else '')
+    if option.get('sideline'):
+        text += ' (side variation)'
+    sources = option.get('sources') or []
+    if canonical_path is not None and sources:
+        canonical = list(canonical_path)
+        if show_all_routes or any(s['path'] != canonical for s in sources):
+            multi = len(sources) > 1 or len(ordered) > 1
+            routes = []
+            for source in sources:
+                route = line_text(source['path'])
+                formatted = linked_line(route, position, refs.color) if position else line(route)
+                prefix = f"{refs.label(source['chapter'])} via " if multi else 'via '
+                routes.append(prefix + formatted)
+            if routes:
+                text += '<br>' + '<br>'.join(routes)
+    return text
 
 
 def numbered(path: Sequence[str], move_san: str) -> str:
@@ -1712,7 +2062,11 @@ def alternatives_section(
         if chapter is not None and not any(chapter in o['chapters'] for o in alternative['options']):
             continue
         played = next(o for o in alternative['options'] if o['move'] == alternative['selected'])
-        route = line_text(alternative['path'])
+        board = alternative['path']
+        route = line_text(board)
+        all_chapters = [cid for o in alternative['options'] for cid in o['chapters']]
+        has_transposed = any(s['path'] != board for o in alternative['options'] for s in (o.get('sources') or []))
+        show_all_routes = has_transposed and len(all_chapters) > len(set(all_chapters))
         for i, option in enumerate(sorted(alternative['options'], key=lambda o: o['move'] != alternative['selected'])):
             difference = (
                 None if option['score'] is None or played['score'] is None else option['score'] - played['score']
@@ -1729,7 +2083,13 @@ def alternatives_section(
                     refs.position_cell({'position': alternative['position']}, route) if i == 0 else '',
                     percentage(alternative['reach']) if i == 0 else '',
                     move,
-                    option_chapters(option, refs),
+                    option_chapters(
+                        option,
+                        refs,
+                        canonical_path=board,
+                        position=alternative['position'],
+                        show_all_routes=show_all_routes,
+                    ),
                     bounded(
                         option['score'],
                         [option['resolved_contribution'], option['resolved_contribution'] + option['unresolved_mass']],

@@ -131,6 +131,11 @@ class MoveOrderRow(TypedDict):
     chapters: list[str]  # chapters holding the position
 
 
+class AlternativeSource(TypedDict):
+    chapter: str
+    path: list[str]
+
+
 class AlternativeOption(TypedDict):
     move: str
     san: str
@@ -141,6 +146,7 @@ class AlternativeOption(TypedDict):
     unresolved_mass: float
     prior_completed_score: float  # the value compared when choosing
     lines: list[MoveOrderRow]  # against the played move; empty for the played move itself
+    sources: NotRequired[list[AlternativeSource]]
 
 
 class Alternative(TypedDict):

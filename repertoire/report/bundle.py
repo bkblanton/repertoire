@@ -271,6 +271,8 @@ def attach_insights(bundle: Bundle) -> None:
             rows.extend(values)
         for row in rows:
             row.update(added.get(row['id'], {}))
+        for row in scope.get('transpositions', {}).get('prepared', []):
+            row.update(added.get(row['id'], {}))
 
 
 def attach_engine(bundle: Bundle) -> None:
@@ -288,6 +290,8 @@ def attach_engine(bundle: Bundle) -> None:
             row['engine'] = moves.get(row['id'])
         for row in scope.get('free_transpositions', []):
             row['engine'] = transpositions.get(row['id'])
+        for row in scope.get('transpositions', {}).get('prepared', []):
+            row['engine'] = moves.get(row['id'])
 
 
 def scope_by_id(data: JsonObject | None, key: str = 'scopes') -> dict[str, JsonObject]:

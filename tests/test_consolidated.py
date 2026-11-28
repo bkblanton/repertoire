@@ -998,6 +998,7 @@ def test_combined_row_and_elo_are_rendered_in_both_documents(complete, monkeypat
             'Openings reached',
             'Vulnerabilities',
             'Strengths',
+            *(['Transpositions'] if '### Transpositions' in subsection else []),
             'Effort and value',
             'Coverage goal',
             'Equivalent gap reach',

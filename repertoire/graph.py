@@ -43,6 +43,7 @@ class Node:
     edges: dict[str, str] = field(default_factory=dict)
     provenance: dict[str, set[str]] = field(default_factory=dict)
     chapter_moves: dict[str, list[str]] = field(default_factory=dict)
+    move_paths: dict[str, list[tuple[str, list[str]]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -135,6 +136,10 @@ def parse_games(games: Iterable[chess.pgn.Game], exclusions: Collection[str] = (
                 recorded = node.chapter_moves.setdefault(cid, [])
                 if uci not in recorded:
                     recorded.append(uci)
+                paths = node.move_paths.setdefault(uci, [])
+                entry = (cid, list(moves))
+                if entry not in paths:
+                    paths.append(entry)
                 pending.append((child, after, moves + [san]))
             stack.extend(reversed(pending))
     if not chapters:

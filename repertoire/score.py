@@ -573,6 +573,7 @@ def alternative_rows(
     """
     overall = plan.overall
     reach = by_position(reaches(overall['model'], overall['order'], overall['raw'], plan.root_weights))
+    chapter_order = {c['id']: i for i, c in enumerate(graph.chapters)}
     rows: list[Alternative] = []
     for k, choice in selection.items():
         node = graph.nodes[k]
@@ -596,6 +597,17 @@ def alternative_rows(
                         'san': san(k, move),
                         'chapters': [cid for cid, recorded in node.chapter_moves.items() if move in recorded],
                         'sideline': not any(recorded[:1] == [move] for recorded in node.chapter_moves.values()),
+                        'sources': [
+                            {'chapter': cid, 'path': path}
+                            for cid, path in sorted(
+                                node.move_paths.get(move, ()),
+                                key=lambda item: (
+                                    chapter_order.get(item[0], len(chapter_order)),
+                                    len(item[1]),
+                                    item[1],
+                                ),
+                            )
+                        ],
                         'score': float(value[KNOWN]) if value[UNKNOWN] == 0 else None,
                         'resolved_contribution': float(value[KNOWN]),
                         'unresolved_mass': float(value[UNKNOWN]),

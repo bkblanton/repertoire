@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from . import edge, effort
+from . import edge, effort, transpositions
 from .attribution import enrich
 from .board_cache import fen_number, move_text, position_of, route_line, san
 from .context import DEFAULT_CACHE, AnalysisContext, stage_main
@@ -332,6 +332,21 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
         reach,
         Posterior(model, order, color, manifest['prior'], manifest['sparse_threshold']),
         evidence,
+        color,
+        lines,
+        manifest['sparse_threshold'],
+    )
+    overall_scope['transpositions'] = transpositions.analyze_transpositions(
+        analysis.source,
+        analysis.manifest['configuration'].get('exclude', ()),
+        graph,
+        model,
+        order,
+        sampled,
+        values,
+        reach,
+        evidence,
+        arrivals,
         color,
         lines,
         manifest['sparse_threshold'],
