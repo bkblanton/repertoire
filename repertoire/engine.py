@@ -34,6 +34,9 @@ LICHESS_WIN_CHANCE_COEFFICIENT = 0.00368208
 # Lichess judges a move by how much it lowers the mover's winning chances (-1 to 1): 0.1 is an inaccuracy, 0.2 a
 # mistake and 0.3 a blunder. On the expected-score scale used here those are 5, 10 and 15 points.
 JUDGEMENTS = ((15.0, 'blunder'), (10.0, 'mistake'), (5.0, 'inaccuracy'))
+# Centipawn loss thresholds paired with JUDGEMENTS when checking existing move notations:
+# 50-99 cp inaccuracy, 100-299 cp mistake, 300+ cp blunder.
+CP_JUDGEMENTS = ((300, 'blunder'), (100, 'mistake'), (50, 'inaccuracy'))
 # Lichess cloud PV lines encode castling in Chess960 UCI (king takes rook).
 CASTLING_UCI = {'e1h1': 'e1g1', 'e1a1': 'e1c1', 'e8h8': 'e8g8', 'e8a8': 'e8c8'}
 CASTLING_FLAG = {'e1h1': 'K', 'e1a1': 'Q', 'e8h8': 'k', 'e8a8': 'q'}
@@ -198,6 +201,16 @@ def strict_position_sharpness(
     return None
 
 
+def _pv_cp(evaluation: Evaluation | None, color: bool) -> int | None:
+    """First line's centipawn evaluation from `color`'s perspective, or None if unavailable or mate."""
+    if evaluation is None or not evaluation['pvs']:
+        return None
+    cp = evaluation['pvs'][0].get('cp')
+    if cp is None:
+        return None
+    return int(cp) if color else -int(cp)
+
+
 def move_evaluation_nag(
     position: Position,
     uci: str,
@@ -209,14 +222,19 @@ def move_evaluation_nag(
     mover = turn(position)
     legal = children(position)
     child = legal.get(uci)
-    before = expected_score(evaluations.get(position), mover)
-    after = expected_score(evaluations.get(child), mover) if child else None
+    before_ev = evaluations.get(position)
+    after_ev = evaluations.get(child) if child else None
+    before = expected_score(before_ev, mover)
+    after = expected_score(after_ev, mover)
     if before is None or after is None:
         return dict(
             evaluated=False,
             expected_nag=None,
             sharpness_verified=False,
             loss_pp=None,
+            loss_cp=None,
+            cp_judgement=None,
+            cp_nag=None,
             gap_pp=None,
             best_move=None,
             best_move_san=None,
@@ -228,6 +246,11 @@ def move_evaluation_nag(
         )
     loss_pp = 100 * (before - after)
     judged_as = judgement(loss_pp)
+    before_cp = _pv_cp(before_ev, mover)
+    after_cp = _pv_cp(after_ev, mover)
+    loss_cp = None if before_cp is None or after_cp is None else before_cp - after_cp
+    cp_judged_as = cp_judgement(loss_cp)
+    cp_nag = JUDGEMENT_TO_NAG[cp_judged_as] if cp_judged_as is not None else None
     ev = evaluations[position]
     pv0 = pv_first_move(position, ev)
     sh = strict_position_sharpness(position, mover, evaluations)
@@ -260,6 +283,9 @@ def move_evaluation_nag(
         expected_nag=expected_nag,
         sharpness_verified=sharpness_verified,
         loss_pp=loss_pp,
+        loss_cp=loss_cp,
+        cp_judgement=cp_judged_as,
+        cp_nag=cp_nag,
         gap_pp=sh['gap_pp'] if sh else None,
         best_move=best_move,
         best_move_san=best_move_san,
@@ -289,6 +315,13 @@ def judgement(loss_pp: float | None) -> str | None:
     if loss_pp is None:
         return None
     return next((name for threshold, name in JUDGEMENTS if loss_pp >= threshold), None)
+
+
+def cp_judgement(loss_cp: int | float | None) -> str | None:
+    """Centipawn-threshold judgement for a move that loses `loss_cp` centipawns."""
+    if loss_cp is None:
+        return None
+    return next((name for threshold, name in CP_JUDGEMENTS if loss_cp >= threshold), None)
 
 
 def exits_summary(stops: Iterable[JsonObject], engine: Mapping[Position, float]) -> JsonObject:
@@ -707,10 +740,30 @@ def _format_nag_set(nags: frozenset[int]) -> str:
     return ''.join(MOVE_EVAL_NAGS[n] for n in order if n in nags)
 
 
-def _occurrence_matches(nags: frozenset[int], expected_nag: int | None, sharpness_verified: bool) -> bool:
+def _occurrence_matches(
+    nags: frozenset[int],
+    expected_nag: int | None,
+    sharpness_verified: bool,
+    cp_nag: int | None = None,
+    loss_cp: int | float | None = None,
+) -> bool:
+    """Whether recorded `nags` fall within the union of score-threshold and centipawn-threshold evaluations."""
     if expected_nag is not None:
-        return nags == frozenset({expected_nag})
+        if nags == frozenset({expected_nag}):
+            return True
+        if loss_cp is not None:
+            if cp_nag is not None and nags == frozenset({cp_nag}):
+                return True
+            if (
+                cp_nag is None
+                and not nags
+                and expected_nag in (chess.pgn.NAG_DUBIOUS_MOVE, chess.pgn.NAG_MISTAKE, chess.pgn.NAG_BLUNDER)
+            ):
+                return True
+        return False
     if not nags:
+        return True
+    if cp_nag is not None and nags == frozenset({cp_nag}):
         return True
     return not sharpness_verified and nags == frozenset({chess.pgn.NAG_GOOD_MOVE})
 
@@ -753,7 +806,13 @@ def _scope_notations(
         evaluated += 1
         expected_nag: int | None = verdict['expected_nag']
         sharpness_verified: bool = verdict['sharpness_verified']
-        disagree = [(cid, n) for cid, n in occ if not _occurrence_matches(n, expected_nag, sharpness_verified)]
+        cp_nag: int | None = verdict['cp_nag']
+        loss_cp: int | None = verdict['loss_cp']
+        disagree = [
+            (cid, n)
+            for cid, n in occ
+            if not _occurrence_matches(n, expected_nag, sharpness_verified, cp_nag=cp_nag, loss_cp=loss_cp)
+        ]
         if not disagree:
             confirmed += 1
             continue
@@ -785,6 +844,8 @@ def _scope_notations(
                 expected_nag=MOVE_EVAL_NAGS[expected_nag] if expected_nag is not None else None,
                 expected_label=MOVE_EVAL_NAGS[expected_nag] if expected_nag is not None else 'none',
                 loss_pp=verdict['loss_pp'],
+                loss_cp=verdict['loss_cp'],
+                cp_judgement=verdict['cp_judgement'],
                 gap_pp=verdict['gap_pp'],
                 best_move_san=verdict['best_move_san'],
                 second_move_san=verdict['second_move_san'],

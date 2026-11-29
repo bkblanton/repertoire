@@ -10,7 +10,9 @@ from test_free_transpositions import scored  # noqa: F401
 from repertoire import score as cli
 from repertoire.board_cache import children
 from repertoire.engine import (
+    _occurrence_matches,
     analyze,
+    cp_judgement,
     exits_summary,
     expected_score,
     is_trivial_recapture,
@@ -413,3 +415,232 @@ def test_engine_notations_audit_orders_by_reach_and_renders(tmp_path, monkeypatc
     generate([path])
     full_md = (path.parent / 'report.md').read_text(encoding='utf-8')
     assert '\u2014' not in full_md
+
+
+def test_cp_judgement_and_wider_notation_range():
+    assert [cp_judgement(x) for x in (None, -10, 0, 49, 50, 99, 100, 299, 300, 500)] == [
+        None,
+        None,
+        None,
+        None,
+        'inaccuracy',
+        'inaccuracy',
+        'mistake',
+        'mistake',
+        'blunder',
+        'blunder',
+    ]
+
+    pos = position('e4 e5 Nf3')
+    child_pos = position('e4 e5 Nf3 Nf6')
+
+    # 0 -> 52 cp for Black (Black loses 52 cp, ~4.8 pp): score says none, cp says ?!.
+    v_inacc_cp = move_evaluation_nag(pos, 'g8f6', {pos: evaluation(cp=0, line='b8c6'), child_pos: evaluation(cp=52)})
+    assert v_inacc_cp['expected_nag'] is None
+    assert v_inacc_cp['loss_cp'] == 52 and v_inacc_cp['cp_nag'] == chess.pgn.NAG_DUBIOUS_MOVE
+    assert _occurrence_matches(
+        frozenset(),
+        v_inacc_cp['expected_nag'],
+        v_inacc_cp['sharpness_verified'],
+        v_inacc_cp['cp_nag'],
+        v_inacc_cp['loss_cp'],
+    )
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_DUBIOUS_MOVE}),
+        v_inacc_cp['expected_nag'],
+        v_inacc_cp['sharpness_verified'],
+        v_inacc_cp['cp_nag'],
+        v_inacc_cp['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_MISTAKE}),
+        v_inacc_cp['expected_nag'],
+        v_inacc_cp['sharpness_verified'],
+        v_inacc_cp['cp_nag'],
+        v_inacc_cp['loss_cp'],
+    )
+
+    # 0 -> 105 cp for Black (Black loses 105 cp, ~9.5 pp): score says ?!, cp says ?.
+    v_overlap_1 = move_evaluation_nag(pos, 'g8f6', {pos: evaluation(cp=0, line='b8c6'), child_pos: evaluation(cp=105)})
+    assert v_overlap_1['expected_nag'] == chess.pgn.NAG_DUBIOUS_MOVE
+    assert v_overlap_1['cp_nag'] == chess.pgn.NAG_MISTAKE
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_DUBIOUS_MOVE}),
+        v_overlap_1['expected_nag'],
+        v_overlap_1['sharpness_verified'],
+        v_overlap_1['cp_nag'],
+        v_overlap_1['loss_cp'],
+    )
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_MISTAKE}),
+        v_overlap_1['expected_nag'],
+        v_overlap_1['sharpness_verified'],
+        v_overlap_1['cp_nag'],
+        v_overlap_1['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_BLUNDER}),
+        v_overlap_1['expected_nag'],
+        v_overlap_1['sharpness_verified'],
+        v_overlap_1['cp_nag'],
+        v_overlap_1['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset(),
+        v_overlap_1['expected_nag'],
+        v_overlap_1['sharpness_verified'],
+        v_overlap_1['cp_nag'],
+        v_overlap_1['loss_cp'],
+    )
+
+    # 0 -> 200 cp for Black (Black loses 200 cp, ~17.6 pp): score says ??, cp says ?.
+    v_overlap_2 = move_evaluation_nag(pos, 'g8f6', {pos: evaluation(cp=0, line='b8c6'), child_pos: evaluation(cp=200)})
+    assert v_overlap_2['expected_nag'] == chess.pgn.NAG_BLUNDER
+    assert v_overlap_2['cp_nag'] == chess.pgn.NAG_MISTAKE
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_MISTAKE}),
+        v_overlap_2['expected_nag'],
+        v_overlap_2['sharpness_verified'],
+        v_overlap_2['cp_nag'],
+        v_overlap_2['loss_cp'],
+    )
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_BLUNDER}),
+        v_overlap_2['expected_nag'],
+        v_overlap_2['sharpness_verified'],
+        v_overlap_2['cp_nag'],
+        v_overlap_2['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_DUBIOUS_MOVE}),
+        v_overlap_2['expected_nag'],
+        v_overlap_2['sharpness_verified'],
+        v_overlap_2['cp_nag'],
+        v_overlap_2['loss_cp'],
+    )
+
+    # -800 -> -500 cp for Black (Black loses 300 cp, ~8.7 pp): score says ?!, cp says ??.
+    v_high_cp = move_evaluation_nag(
+        pos, 'g8f6', {pos: evaluation(cp=-800, line='b8c6'), child_pos: evaluation(cp=-500)}
+    )
+    assert v_high_cp['expected_nag'] == chess.pgn.NAG_DUBIOUS_MOVE
+    assert v_high_cp['cp_nag'] == chess.pgn.NAG_BLUNDER
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_DUBIOUS_MOVE}),
+        v_high_cp['expected_nag'],
+        v_high_cp['sharpness_verified'],
+        v_high_cp['cp_nag'],
+        v_high_cp['loss_cp'],
+    )
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_BLUNDER}),
+        v_high_cp['expected_nag'],
+        v_high_cp['sharpness_verified'],
+        v_high_cp['cp_nag'],
+        v_high_cp['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_MISTAKE}),
+        v_high_cp['expected_nag'],
+        v_high_cp['sharpness_verified'],
+        v_high_cp['cp_nag'],
+        v_high_cp['loss_cp'],
+    )
+
+    # Mate evaluation: loss_cp is None, so only score threshold applies (none is NOT valid).
+    v_mate = move_evaluation_nag(pos, 'g8f6', {pos: evaluation(mate=-3, line='b8c6'), child_pos: evaluation(cp=-100)})
+    assert v_mate['expected_nag'] == chess.pgn.NAG_BLUNDER
+    assert v_mate['loss_cp'] is None and v_mate['cp_nag'] is None
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_BLUNDER}),
+        v_mate['expected_nag'],
+        v_mate['sharpness_verified'],
+        v_mate['cp_nag'],
+        v_mate['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset(), v_mate['expected_nag'], v_mate['sharpness_verified'], v_mate['cp_nag'], v_mate['loss_cp']
+    )
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_MISTAKE}),
+        v_mate['expected_nag'],
+        v_mate['sharpness_verified'],
+        v_mate['cp_nag'],
+        v_mate['loss_cp'],
+    )
+
+
+def test_engine_notations_audit_accepts_union_of_score_and_cp_thresholds(tmp_path, monkeypatch, evaluation_store):
+    from repertoire.report.bundle import load
+    from repertoire.report.links import bundle_refs
+    from repertoire.report.sections import engine_section
+
+    monkeypatch.setattr(httpx.Client, 'request', lambda *a, **k: pytest.fail('Must stay offline'))
+    # 1...e5 $6: loses 52 cp (~4.8 pp) -> valid via cp threshold (?!).
+    # 2.Nc3 $2: loses 200 cp (~17.6 pp) -> valid via cp threshold (?), even though score says ??.
+    # 2...Nf6 $4: loses 105 cp (~9.5 pp) -> inaccurate (neither score ?! nor cp ?).
+    pgn_text = (
+        '[ChapterURL "https://lichess.org/study/test/ch1"]\n[ChapterName "Union"]\n\n1. e4 e5 $6 2. Nc3 $2 Nf6 $4 *\n'
+    )
+    g = graph(tmp_path, pgn_text)
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    tables = {
+        position('e4'): [('e7e5', 90, 0, 10)],
+        position('e4 e5 Nc3'): [('g8f6', 60, 0, 40)],
+    }
+    for k in g.nodes:
+        rows = tables.get(k, [])
+        totals = [sum(r[i] for r in rows) for i in (1, 2, 3)] if rows else [50, 0, 50]
+        cache_row(cache, k, data(*totals, rows))
+
+    cfg = tmp_path / 'config.json'
+    cfg.write_text('{"policy": {}}')
+    cli.analyze(
+        SimpleNamespace(
+            config=str(cfg),
+            pgn=str(tmp_path / 'fixture.pgn'),
+            color='white',
+            output=str(tmp_path / 'white'),
+            command='run',
+            cache=str(cache),
+            offline=True,
+            refresh=False,
+            prior=[0.5] * 3,
+            sparse_threshold=30,
+            tolerance=1.0,
+        )
+    )
+    path = tmp_path / 'white.json'
+    companions(path, cache)
+
+    with Store(evaluation_store) as store:
+        store.put(position(''), evaluation(cp=0, line='e2e4'))
+        store.put(position('e4'), evaluation(cp=0, line='c7c5'))
+        # 1...e5 loses 52 cp for Black (cp 0 -> +52).
+        store.put(position('e4 e5'), evaluation(cp=52, line='g1f3'))
+        # 2.Nc3 loses 200 cp for White (cp +52 -> -148).
+        store.put(position('e4 e5 Nc3'), evaluation(cp=-148, line='b8c6'))
+        # 2...Nf6 loses 105 cp for Black (cp -148 -> -43).
+        store.put(position('e4 e5 Nc3 Nf6'), evaluation(cp=-43, line='g1f3'))
+
+    result = analyze(path, cache)
+    overall_notes = next(s for s in result['scopes'] if s['id'] == 'overall')['notations']
+    by_move = {(i['position'], i['move']): i for i in overall_notes['items']}
+    # 1...e5 $6 and 2.Nc3 $2 are both accepted under the wider range.
+    assert (position('e4'), 'e7e5') not in by_move
+    assert (position('e4 e5'), 'b1c3') not in by_move
+    # 2...Nf6 $4 is outside both ?! (score) and ? (cp) -> flagged as inaccurate.
+    nf6_item = by_move[(position('e4 e5 Nc3'), 'g8f6')]
+    assert nf6_item['status'] == 'inaccurate'
+    assert nf6_item['current_label'] == '??'
+    assert nf6_item['expected_label'] == '?!'
+    assert nf6_item['loss_cp'] == 105
+    assert nf6_item['cp_judgement'] == 'mistake'
+
+    path.with_suffix('.engine.json').write_text(json.dumps(result))
+    bundle = load([path], strict=False)[0]
+    refs = bundle_refs(bundle)
+    eng_md = '\n'.join(engine_section(bundle, refs, 10))
+    assert '50-99 cp' in eng_md and '100-299 cp' in eng_md and '300+ cp' in eng_md
+    assert '-105 cp' in eng_md

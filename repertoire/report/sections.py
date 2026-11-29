@@ -1689,12 +1689,20 @@ def _format_nag_cell(item: JsonObject) -> str:
 def _notation_basis(item: JsonObject) -> str:
     expected = item.get('expected_nag')
     loss = item.get('loss_pp')
+    loss_cp = item.get('loss_cp')
+    cp_j = item.get('cp_judgement')
     gap = item.get('gap_pp')
     best = item.get('best_move_san')
     second = item.get('second_move_san')
     if expected in ('?!', '?', '??'):
         j = item.get('judgement') or 'drop'
-        parts = [f'{j} (-{loss:.1f} pp)' if loss is not None else str(j)]
+        if loss is not None and loss_cp is not None:
+            cp_part = f'-{loss_cp} cp' if loss_cp >= 0 else f'+{abs(loss_cp)} cp'
+            parts = [f'{j} (-{loss:.1f} pp, {cp_part})']
+        elif loss is not None:
+            parts = [f'{j} (-{loss:.1f} pp)']
+        else:
+            parts = [str(j)]
         if best:
             parts.append(f'best {escape(best)}')
         return '; '.join(parts)
@@ -1715,6 +1723,9 @@ def _notation_basis(item: JsonObject) -> str:
         if loss is not None
         else 'not flagged by engine'
     )
+    if loss is not None and loss_cp is not None:
+        cp_suffix = f'{loss_cp} cp ({cp_j})' if cp_j else f'{loss_cp} cp (< 50 cp)'
+        loss_note = f'{loss_note}, {cp_suffix}'
     if has_neg and not has_bang:
         return loss_note
     if has_bang:
@@ -1752,8 +1763,10 @@ def _move_notations_section(notations: JsonObject, scope: JsonObject, refs: Chap
         f'{notations["confirmed"]:,} match, {notations["missing_count"]:,} are missing a notation '
         '(`!`, `?!`, `?`, `??`), and '
         f'{notations["inaccurate_count"]:,} have an inaccurate notation, ordered by reach. '
-        'Engine glyphs use Lichess thresholds (`?!` at 5 pp, `?` at 10 pp, `??` at 15 pp) and `!` when a '
-        'non-recapture best move beats the second choice by at least 5 pp.',
+        'Suggested glyphs use Lichess score thresholds (`?!` at 5 pp, `?` at 10 pp, `??` at 15 pp) and `!` when a '
+        'non-recapture best move beats the second choice by at least 5 pp; existing notations are only flagged as '
+        'inaccurate when they fall outside the union of those score thresholds and centipawn thresholds '
+        '(`?!` 50-99 cp, `?` 100-299 cp, `??` 300+ cp).',
         '',
         *table(headers, [row_cells(item) for item in items[:top]]),
     ]
