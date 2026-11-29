@@ -67,7 +67,7 @@ from .sections import (
     transpositions_section,
     vulnerabilities_section,
 )
-from .tables import chapter_table, engine_cell, leading_entries, summary_own_priorities
+from .tables import chapter_table, engine_cell, summary_own_priorities
 
 LINKS_NOTE = (
     'Line links open the position on the Lichess analysis board, where you choose your move; '
@@ -229,7 +229,6 @@ def chapter_page(
         ('prepared-depth', 'Prepared-depth distribution'),
         ('spread', 'Branch score spread'),
         ('character', 'Preparation, replies, and resulting positions'),
-        ('entries', 'Exact first-entry positions'),
     ]
     text = [
         f'<a id="{anchor}"></a>',
@@ -328,8 +327,7 @@ def chapter_page(
         )
     text += [*[f'- {fact}' for fact in facts], '']
     text += ['On this page: ' + ' · '.join(f'[{title}](#{anchor}-{key})' for key, title in contents), '']
-    text += section('## Where this chapter starts', f'{anchor}-starts')
-    text += leading_entries(chapter, preparation.get(cid), refs) or ['Entry routes are unavailable.', '']
+    text += entry_routes_section(chapter, preparation.get(cid), refs, anchor=f'{anchor}-starts')
     text += alternatives
     text += edge_section(
         vulnerabilities.get(cid), refs, chapter_top, level='##', anchor=f'{anchor}-edge', detailed=False
@@ -369,7 +367,6 @@ def chapter_page(
     text += character_section(char, refs, chapter_top, level='##', anchor=f'{anchor}-character') or section(
         '## Preparation, replies, and resulting positions', f'{anchor}-character'
     ) + ['Character analysis pending.', '']
-    text += entry_routes_section(chapter, preparation.get(cid), refs)
     return text
 
 

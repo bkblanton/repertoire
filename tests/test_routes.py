@@ -152,8 +152,126 @@ def test_entry_examples_merge_unrecorded_immediate_transpositions(tmp_path):
     result = first_entry_examples(evaluator(g, evidence), {g.roots[0]: 1.0}, entries, 1.0, {anchor: 0.3, later: 0.7})
     row = next(r for r in result['positions'] if r['position'] == later)
     assert row['conditional_first_entry_weight'] == pytest.approx(0.7)
+    assert row['route_count'] == 2
     assert row['example']['conditional_probability'] == pytest.approx(0.5)
     assert row['example']['path_san'] == ['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'Bc5', 'Bg2', 'Nf6']
+    assert [(r['path_san'], pytest.approx(r['conditional_probability'])) for r in row['routes']] == [
+        (['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'Bc5', 'Bg2', 'Nf6'], pytest.approx(0.5)),
+        (['e4', 'e5', 'Nc3', 'Nf6', 'g3', 'Bc5', 'Bg2', 'Nc6'], pytest.approx(0.2)),
+    ]
+
+
+def test_entry_routes_section_groups_transpositions_and_collapses_below_threshold():
+    from repertoire.report.sections import entry_routes_section
+
+    p1 = position('e4 e5 Nc3 Nc6 g3 Nf6')
+    p2 = position('e4 e5 Nc3 Nc6 g3 Bc5')
+    p3 = position('e4 e5 Nc3 Nc6 g3 d6')
+    p4 = position('e4 e5 Nc3 Nc6 g3 g6')
+    p5 = position('e4 e5 Nc3 Nc6 g3 Bb4')
+    chapter = {
+        'id': 'c1',
+        'name': 'Vienna',
+        'entries': [
+            {
+                'position': p1,
+                'path': ['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'Nf6'],
+                'opponent_rating': {'mean': 1700, 'known_coverage': 1.0},
+            },
+            {
+                'position': p2,
+                'path': ['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'Bc5'],
+                'opponent_rating': {'mean': 1710, 'known_coverage': 1.0},
+            },
+            {
+                'position': p3,
+                'path': ['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'd6'],
+                'opponent_rating': {'mean': 1720, 'known_coverage': 1.0},
+            },
+            {
+                'position': p4,
+                'path': ['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'g6'],
+                'opponent_rating': {'mean': 1730, 'known_coverage': 1.0},
+            },
+            {
+                'position': p5,
+                'path': ['e4', 'e5', 'Nc3', 'Nc6', 'g3', 'Bb4'],
+                'opponent_rating': {'mean': 1740, 'known_coverage': 1.0},
+            },
+        ],
+    }
+
+    def route(line, prob):
+        return {'line': line, 'conditional_probability': prob, 'root_probability': prob}
+
+    scope = {
+        'entry_routes': {
+            'status': 'resolved',
+            'entry_probability': 1.0,
+            'positions': [
+                {
+                    'position': p1,
+                    'conditional_first_entry_weight': 0.80,
+                    'route_count': 4,
+                    'example': route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...Nf6', 0.50),
+                    'routes': [
+                        route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...Nf6', 0.50),
+                        route('1.e4 1...e5 2.Nc3 2...Nf6 3.g3 3...Nc6', 0.29),
+                        route('1.e4 1...Nc6 2.Nc3 2...e5 3.g3 3...Nf6', 0.006),
+                        route('1.e4 1...Nf6 2.Nc3 2...e5 3.g3 3...Nc6', 0.004),
+                    ],
+                },
+                {
+                    'position': p2,
+                    'conditional_first_entry_weight': 0.10,
+                    'route_count': 1,
+                    'example': route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...Bc5', 0.10),
+                    'routes': [route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...Bc5', 0.10)],
+                },
+                {
+                    'position': p3,
+                    'conditional_first_entry_weight': 0.06,
+                    'route_count': 1,
+                    'example': route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...d6', 0.06),
+                    'routes': [route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...d6', 0.06)],
+                },
+                {
+                    'position': p4,
+                    'conditional_first_entry_weight': 0.035,
+                    'route_count': 1,
+                    'example': route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...g6', 0.035),
+                    'routes': [route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...g6', 0.035)],
+                },
+                {
+                    'position': p5,
+                    'conditional_first_entry_weight': 0.005,
+                    'route_count': 2,
+                    'example': route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...Bb4', 0.004),
+                    'routes': [
+                        route('1.e4 1...e5 2.Nc3 2...Nc6 3.g3 3...Bb4', 0.004),
+                        route('1.e4 1...e5 2.Nc3 2...Bb4 3.g3 3...Nc6', 0.001),
+                    ],
+                },
+            ],
+        }
+    }
+    refs = Chapters({'color': 'white', 'chapters': [chapter]})
+    rendered = '\n'.join(entry_routes_section(chapter, scope, refs))
+    assert '## Where this chapter starts' in rendered
+    assert '| Entry position (move orders) | Share of entries | Opponent rating |' in rendered
+    # Entry 1 shows both >=1% move orders and collapses the 2 rarer ones (1.0%).
+    assert '1. e4 e5 2. Nc3 Nc6 3. g3 Nf6](https://lichess.org/analysis/pgn/' in rendered
+    assert ') (50.0%)<br>[' in rendered
+    assert '1. e4 e5 2. Nc3 Nf6 3. g3 Nc6](' in rendered
+    assert ') (29.0%)<br>and 2 rarer move orders (1.0%)' in rendered
+    # Single-route entries (including the 4th entry at 3.5%, beyond old top=3 cap) omit any share suffix.
+    main_part, details_part = rendered.split('<details>', 1)
+    assert '3. g3 g6](' in main_part
+    assert '3. g3 Bc5](' in main_part and '(10.0%)' not in main_part
+    # Sub-1% entry position collapses into <details> and keeps its primary route + rarer summary.
+    assert '<summary>Remaining 1 entry position (0.50% of entries)</summary>' in details_part
+    assert '3. g3 Bb4](' in details_part
+    assert 'and 1 rarer move order (0.10%)' in details_part
 
 
 def test_own_summary_ranking_weights_reach_filters_sparse_and_shows_weighted_percentages():
@@ -198,8 +316,9 @@ def test_new_insights_are_automated_in_report_and_summary(complete):
         for i in range(1, len(bundle['report']['chapters']) + 1)
     )
     assert chapters.count('\n## Prepared-depth distribution\n') == len(bundle['report']['chapters'])
-    assert '| Share of entries | Share of this route |' in chapters
+    assert '| Entry position (move orders) | Share of entries | Opponent rating |' in chapters
     assert 'Every position where games first enter this chapter' in chapters
+    assert 'Exact first-entry positions' not in chapters
     assert 'Own moves to review' in summary
     assert re.search(r'<br>(1 in [\d,.]+ games|every game) \|', full + summary)
     assert 'Median prepared depth' in summary

@@ -28,8 +28,8 @@ from .format import (
     spread_display,
     weighted,
 )
-from .links import Chapters, linked_line
-from .markdown import Cell, SourceCell, drop_uniform, table
+from .links import Chapters
+from .markdown import Cell, drop_uniform, table
 
 
 def chapter_table(
@@ -230,37 +230,6 @@ def position_contribution_table(rows: Iterable[JsonObject], scope: JsonObject, r
         {'Position type'},
     )
     return table(headers, values)
-
-
-def leading_entries(chapter: JsonObject, scope: JsonObject | None, refs: Chapters, top: int = 3) -> list[str]:
-    refs = refs.for_scope(chapter['id'])
-    entries = {e['position']: e for e in chapter['entries']}
-    routes = (scope or {}).get('entry_routes', {}).get('positions', [])
-    selected = sorted(routes, key=lambda r: -r['conditional_first_entry_weight'])[:top]
-    if not selected:
-        return []
-    rows: list[list[Cell]] = []
-    for route in selected:
-        original = dict(entries[route['position']], _opening_entry=True)
-        cell = refs.sources(original)
-        mixture = chapter.get('entry_opening_sources', {}).get(route['position'], [])
-        if mixture:
-            labels = [refs.opening_label(source) for source in mixture]
-            cell = SourceCell(str(cell), labels[0], 'Also: ' + '; '.join(labels[1:]) if len(labels) > 1 else '')
-        rows.append(
-            [
-                linked_line(route['example']['line'], route['position'], refs.color),
-                cell,
-                percentage(route['conditional_first_entry_weight']),
-                opponent_rating(original.get('opponent_rating')),
-            ]
-        )
-    return [
-        *table(['Entry position (example route)', 'Chapter source', 'Share of entries', 'Opponent rating'], rows),
-        'Each line is one real route to its entry position; the share counts every move order. '
-        f'[All entry positions and routes](#{refs.anchor(chapter["id"])}-entries).',
-        '',
-    ]
 
 
 def summary_own_priorities(

@@ -51,7 +51,7 @@ Collapsed sections follow: where your edge comes from, the most common positions
 
 `reports/report.md` holds the detail for both colors: chapter tables, alternatives, where the edge comes from, exit points, positions, openings, vulnerabilities, strengths, the engine view, transpositions (including free transpositions and study consistency warnings), effort and value, gap priorities, depth distributions, correlations, and the glossary (*Definitions and evidence*). Tables state their main caveat in one sentence and link to the glossary instead of repeating it.
 
-Each chapter has its own page in `reports/chapters/` (`W1.md`, `W2.md`, ... and `B1.md`, `B2.md`, ...). It opens with a table of the chapter's headline figures and a short list of its opponents, preparation, gaps and evidence, then shows where the chapter starts, how its first moves compare where they compete with another chapter's, where its edge comes from, its exit points, positions, openings reached, vulnerabilities, strengths, its engine view, transpositions, gaps, depth, and every entry position and route. It links to the neighboring chapters and to the chapter on Lichess. `reports/openings/white.md` and `black.md` hold the evidence for each opening.
+Each chapter has its own page in `reports/chapters/` (`W1.md`, `W2.md`, ... and `B1.md`, `B2.md`, ...). It opens with a table of the chapter's headline figures and a short list of its opponents, preparation, gaps and evidence, then shows where the chapter starts (every entry position and the transposing move orders that reach it), how its first moves compare where they compete with another chapter's, where its edge comes from, its exit points, positions, openings reached, vulnerabilities, strengths, its engine view, transpositions, gaps, and depth. It links to the neighboring chapters and to the chapter on Lichess. `reports/openings/white.md` and `black.md` hold the evidence for each opening.
 
 ### Columns
 
@@ -129,7 +129,7 @@ Chapters still overlap where one chapter's line passes through another's entry, 
 
 **Chapter transitions** (full report) answer: among games that first enter one chapter, how often do they reach another at or after that point? Entering both at once counts. Transitions are directed: A to B differs from B to A. The model does not follow games through unknown positions to a later return.
 
-**Entry routes** (chapter pages) show the most likely single route to each entry. An entry's weight includes every route that reaches it first; the route shown may carry only part of that weight.
+**Entry routes** (chapter pages, under *Where this chapter starts*) group each entry position with the actual first-arrival move orders reaching it (showing entry positions and move orders from 1% share of entries, and collapsing rarer ones). An entry's weight includes every route that reaches it first.
 
 **Chapter order** defaults to your study or PGN order. Setting [`chapter_order`](usage.md#other-options) to `"opening"` anchors each chapter at the most likely route to the deepest position in the repertoire graph that strictly more than half of the games entering the chapter pass through (its majority-flow position), then recursively orders branches at every split by the union first-entry reach of all entries of the chapters in each branch under the overall policy (so overlapping chapters and competing alternatives are never double-counted).
 

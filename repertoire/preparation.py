@@ -396,9 +396,9 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
             'probabilities and exact stopping depths retain transposed '
             'elapsed-depth histories. Missing reply distributions have finite '
             'structural bounds. Missing leaf scores do not affect depth.',
-            entry_example_definition='Highest-probability single root-to-first-arrival path for each entry '
-            'board. All routes contribute to entry weights; example probabilities '
-            'are subsets, conditional on chapter entry.',
+            entry_example_definition='Highest-probability root-to-first-arrival paths (and exact route count) '
+            'for each entry board. All routes contribute to entry weights; individual route '
+            'probabilities are subsets, conditional on chapter entry.',
         ),
         validation=dict(
             original_scores_reproduced=True,

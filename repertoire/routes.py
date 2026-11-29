@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, cast
 
 from .board_cache import children, fen_number, move_text, next_number, position_of, san
-from .evaluate import Route, Weights, better_route, by_position
+from .evaluate import Route, Weights, by_position
 from .schema import JsonObject, Position
 from .status import Status
 
@@ -142,29 +142,63 @@ def depth_distribution(evaluator: 'Evaluator | None', starts: Weights, answered:
     )
 
 
+def _route_sort_key(route: Route) -> tuple[float, Position, tuple[str, ...]]:
+    """Order routes by descending probability, matching evaluate.better_route on ties."""
+    return (-route[0], route[1], route[2])
+
+
 def first_entry_examples(
     evaluator: 'Evaluator',
     roots: Weights,
     entries: Iterable[Position],
     expected_probability: float | None = None,
     expected_weights: Mapping[Position, float] | None = None,
+    max_routes: int = 50,
 ) -> JsonObject:
-    """Sum ALL first arrivals; retain the most likely genuine route to each board.
+    """Sum ALL first arrivals; retain the exact top first-arrival routes to each board.
 
-    Example-route mass is only a subset of its entry-position mass. Paths stop
-    on first chapter arrival, so a bypass example cannot pass an earlier entry.
+    Paths stop on first chapter arrival, so no route can pass an earlier entry.
+    `example` keeps the single most likely route, `routes` lists up to `max_routes`
+    highest-probability distinct move orders, and `route_count` records the exact
+    number of distinct positive-probability routes reaching the entry board.
     """
     entries = set(entries)
     mass = evaluator.reaches(roots, stop_at=entries)
-    routes = evaluator.routes(roots, stop_at=entries)
-    nodes = {k: mass[k] for k in reversed(evaluator.values) if position_of(k) in entries and mass[k]}
+    starts = evaluator.entry_nodes(roots)
+    order = [k for k in reversed(evaluator.values) if mass.get(k, 0.0) > 0]
+    path_counts: defaultdict[Position, int] = defaultdict(int)
+    top_routes: defaultdict[Position, list[Route]] = defaultdict(list)
+    for k, w in starts.items():
+        if w > 0:
+            path_counts[k] += 1
+            top_routes[k].append((w, k, ()))
+    for k in order:
+        if position_of(k) in entries:
+            continue
+        routes_k = top_routes.get(k)
+        if not routes_k:
+            continue
+        if len(routes_k) > max_routes:
+            routes_k.sort(key=_route_sort_key)
+            del routes_k[max_routes:]
+        count_k = path_counts[k]
+        for move, probability, target in evaluator.edges[k]:
+            if probability <= 0:
+                continue
+            path_counts[target] += count_k
+            target_routes = top_routes[target]
+            for route_prob, root, path in routes_k:
+                target_routes.append((route_prob * probability, root, (*path, move)))
+
+    nodes = {k: mass[k] for k in order if position_of(k) in entries}
     # Inside a repetition loop an entry can be first reached in several history nodes.
     arrivals = by_position(nodes)
-    witnesses: dict[Position, Route] = {}
+    entry_route_counts: defaultdict[Position, int] = defaultdict(int)
+    entry_routes: defaultdict[Position, list[Route]] = defaultdict(list)
     for k in nodes:
-        position = position_of(k)
-        if position not in witnesses or better_route(routes[k], witnesses[position]):
-            witnesses[position] = routes[k]
+        pos = position_of(k)
+        entry_route_counts[pos] += path_counts[k]
+        entry_routes[pos].extend(top_routes[k])
     total = sum(arrivals.values())
     if expected_probability is not None and not math.isclose(total, expected_probability, abs_tol=1e-10):
         raise AssertionError('First-entry examples differ from saved chapter reach')
@@ -174,10 +208,11 @@ def first_entry_examples(
         for k in set(arrivals) | set(expected_weights):
             if not math.isclose(arrivals.get(k, 0.0) / total, expected_weights.get(k, 0.0), abs_tol=1e-10):
                 raise AssertionError('First-entry examples differ from saved entry weights')
-    rows: list[JsonObject] = []
-    for k, arrival in sorted(arrivals.items(), key=lambda item: (-item[1], item[0])):
-        probability, root, path = witnesses[k]
-        position, number = position_of(root), fen_number(evaluator.graph.nodes[position_of(root)].fen)
+
+    def format_route(route: Route, target: Position) -> JsonObject:
+        probability, root, path = route
+        root_pos = position_of(root)
+        position, number = root_pos, fen_number(evaluator.graph.nodes[root_pos].fen)
         sans: list[str] = []
         text: list[str] = []
         for uci in path:
@@ -186,21 +221,34 @@ def first_entry_examples(
             sans.append(san(position, uci))
             text.append(move_text(position, number, uci))
             position, number = children(position)[uci], next_number(position, number)
-        if position != k:
+        if position != target:
             raise AssertionError('Example route does not reach its entry board')
+        return dict(
+            root_position=root_pos,
+            root_fen=evaluator.graph.nodes[root_pos].fen,
+            path_uci=list(path),
+            path_san=sans,
+            line=' '.join(text) or '(PGN root)',
+            root_probability=probability,
+            conditional_probability=probability / total,
+        )
+
+    rows: list[JsonObject] = []
+    for k, arrival in sorted(arrivals.items(), key=lambda item: (-item[1], item[0])):
+        routes_for_pos = sorted(entry_routes[k], key=_route_sort_key)[:max_routes]
+        formatted = [format_route(route, k) for route in routes_for_pos]
+        weight = arrival / total
+        if entry_route_counts[k] <= max_routes and not math.isclose(
+            sum(r['conditional_probability'] for r in formatted), weight, abs_tol=1e-10
+        ):
+            raise AssertionError('Entry route probabilities do not sum to entry weight')
         rows.append(
             dict(
                 position=k,
-                conditional_first_entry_weight=arrival / total,
-                example=dict(
-                    root_position=position_of(root),
-                    root_fen=evaluator.graph.nodes[position_of(root)].fen,
-                    path_uci=list(path),
-                    path_san=sans,
-                    line=' '.join(text) or '(PGN root)',
-                    root_probability=probability,
-                    conditional_probability=probability / total,
-                ),
+                conditional_first_entry_weight=weight,
+                route_count=entry_route_counts[k],
+                example=formatted[0],
+                routes=formatted,
             )
         )
     return dict(status=Status.RESOLVED, entry_probability=total, positions=rows)

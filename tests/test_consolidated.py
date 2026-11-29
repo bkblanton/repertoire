@@ -92,7 +92,9 @@ def test_full_and_summary_preserve_metrics_sources_and_separate_reply_tables(com
     assert 'Optional memorization and trimming analysis' not in full
     assert 'Trim gain (pp)' not in full
     assert 'optional trimming' not in summary.lower()
-    assert all('Exact first-entry positions' in page for page in chapters)
+    assert all(
+        '## Where this chapter starts' in page and 'Exact first-entry positions' not in page for page in chapters
+    )
     assert 'Posterior mean' not in full and 'Empirical score' not in full
     everything = '\n'.join([full, summary, *chapters])
     assert 'Study description' not in everything and '\u2014' not in everything

@@ -56,7 +56,7 @@ from .format import (
     weighted,
 )
 from .links import Chapters, analysis_url, bundle_refs, exit_reply, linked_line
-from .markdown import Cell, about, drop_uniform, section, table
+from .markdown import Cell, SourceCell, about, drop_uniform, section, table
 from .tables import (
     opening_table,
     own_move_table,
@@ -2649,45 +2649,96 @@ def depth_section(scope: JsonObject | None, level: str = '###', anchor: str | No
     return text + table(headers, rows)
 
 
-def entry_routes_section(chapter: JsonObject, scope: JsonObject | None, refs: Chapters, level: str = '##') -> list[str]:
-    refs = refs.for_scope(chapter['id'])
-    text = [
-        *section(f'{level} Exact first-entry positions', f'{refs.anchor(chapter["id"])}-entries'),
-        'Every position where games first enter this chapter, as a share of the games that enter it; each game '
-        'counts once. The example is the most likely route to the position, and *share of this route* counts that '
-        f'route alone. {about("first-entry")}.',
-        '',
+ENTRY_MIN_SHARE = 0.01
+
+
+def _entry_routes_cell(row: JsonObject, refs: Chapters, min_share: float = ENTRY_MIN_SHARE) -> str:
+    """Format an entry position's move orders: single route directly, or each route >= min_share plus a tail."""
+    position = row['position']
+    weight = row['conditional_first_entry_weight']
+    all_routes = row.get('routes') or [row['example']]
+    route_count = row.get('route_count')
+    if route_count is None:
+        has_extra = weight - all_routes[0]['conditional_probability'] > 1e-6
+        route_count = 2 if has_extra else 1
+    if route_count <= 1:
+        return linked_line(all_routes[0]['line'], position, refs.color)
+    shown = [r for r in all_routes if r['conditional_probability'] >= min_share] or all_routes[:1]
+    parts = [
+        f"{linked_line(r['line'], position, refs.color)} ({percentage(r['conditional_probability'])})"
+        for r in shown
     ]
+    hidden_count = route_count - len(shown)
+    if hidden_count > 0:
+        hidden_share = max(0.0, weight - sum(r['conditional_probability'] for r in shown))
+        if row.get('route_count') is not None:
+            noun = 'move order' if hidden_count == 1 else 'move orders'
+            parts.append(f'and {hidden_count:,} rarer {noun} ({percentage(hidden_share)})')
+        else:
+            parts.append(f'and rarer move orders ({percentage(hidden_share)})')
+    return '<br>'.join(parts)
+
+
+def entry_routes_section(
+    chapter: JsonObject,
+    scope: JsonObject | None,
+    refs: Chapters,
+    level: str = '##',
+    anchor: str | None = None,
+    min_share: float = ENTRY_MIN_SHARE,
+) -> list[str]:
+    refs = refs.for_scope(chapter['id'])
+    anchor = anchor or f'{refs.anchor(chapter["id"])}-starts'
+    text = section(f'{level} Where this chapter starts', anchor)
     routes = (scope or {}).get('entry_routes', {})
     entries = {e['position']: e for e in chapter['entries']}
-    if routes.get('status') == Status.RESOLVED:
-        rows: list[list[str]] = []
-        for r in routes['positions']:
-            original = entries[r['position']]
-            example = r['example']
-            rows.append(
-                [
-                    linked_line(example['line'], r['position'], refs.color),
-                    refs.sources(dict(original, _opening_entry=True)),
-                    percentage(r['conditional_first_entry_weight']),
-                    percentage(example['conditional_probability']),
-                    opponent_rating(original.get('opponent_rating')),
-                ]
-            )
-        text += table(
-            [
-                'Entry position (example route)',
-                'Chapter source',
-                'Share of entries',
-                'Share of this route',
-                'Opponent rating',
-            ],
-            rows,
-        )
-        zero = len(entries) - len(rows)
+    if routes.get('status') == Status.RESOLVED and routes.get('positions'):
+        text += [
+            'Every position where games first enter this chapter, grouped with the move orders reaching it '
+            '(from 1% share of entries); each game counts once. '
+            f'{about("first-entry")}.',
+            '',
+        ]
+        headers = ['Entry position (move orders)', 'Chapter source', 'Share of entries', 'Opponent rating']
+
+        def make_row(row: JsonObject) -> list[Cell]:
+            original = dict(entries[row['position']], _opening_entry=True)
+            source = refs.sources(original)
+            mixture = chapter.get('entry_opening_sources', {}).get(row['position'], [])
+            if mixture:
+                labels = [refs.opening_label(item) for item in mixture]
+                source = SourceCell(
+                    str(source), labels[0], 'Also: ' + '; '.join(labels[1:]) if len(labels) > 1 else ''
+                )
+            return [
+                _entry_routes_cell(row, refs, min_share=min_share),
+                source,
+                percentage(row['conditional_first_entry_weight']),
+                opponent_rating(original.get('opponent_rating')),
+            ]
+
+        positions = routes['positions']
+        main = [r for r in positions if r['conditional_first_entry_weight'] >= min_share] or positions[:1]
+        rest = positions[len(main) :]
+        text += table(headers, [make_row(r) for r in main])
+        if rest:
+            rest_share = sum(r['conditional_first_entry_weight'] for r in rest)
+            noun = 'entry position' if len(rest) == 1 else 'entry positions'
+            text += [
+                '<details>',
+                f'<summary>Remaining {len(rest)} {noun} ({percentage(rest_share)} of entries)</summary>',
+                '',
+                *table(headers, [make_row(r) for r in rest]),
+                '</details>',
+                '',
+            ]
+        zero = len(entries) - len(positions)
         if zero:
-            text += [f'{zero} additional configured entry positions have zero modeled arrival.', '']
+            noun = 'position has' if zero == 1 else 'positions have'
+            text += [f'{zero} additional configured entry {noun} zero modeled arrival.', '']
         return text
+    if not chapter.get('entries'):
+        return text + ['Entry routes are unavailable.', '']
     text += [
         'Actual first-arrival examples are unavailable. The lines below label '
         'exact boards and do not imply that games followed those move orders.',

@@ -146,11 +146,8 @@ def test_summary_is_narrow_and_new_insights_and_entry_explanations_are_visible(c
     assert 'Branch score spread' in full and 'Move gain and preparation gain' in full
     page = (path.parent / 'chapters' / 'W1.md').read_text(encoding='utf-8')
     assert 'Where this chapter starts' in page
-    assert (
-        page.index('Where this chapter starts')
-        < page.index('## Where preparation ends')
-        < page.index('## Exact first-entry positions')
-    )
+    assert '## Exact first-entry positions' not in page
+    assert page.index('## Where this chapter starts') < page.index('## Where preparation ends')
     assert '| Gain split |' in full and '95%:' in full
     anchors = set(re.findall(r'<a id="([^"]+)"', full))
     assert all(a in anchors for a in re.findall(r'\]\(report.md#([^)]+)\)', summary))
