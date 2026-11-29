@@ -2455,8 +2455,7 @@ def _entry_routes_cell(row: JsonObject, refs: Chapters, min_share: float = ENTRY
         return linked_line(all_routes[0]['line'], position, refs.color)
     shown = [r for r in all_routes if r['conditional_probability'] >= min_share] or all_routes[:1]
     parts = [
-        f"{linked_line(r['line'], position, refs.color)} ({percentage(r['conditional_probability'])})"
-        for r in shown
+        f"{linked_line(r['line'], position, refs.color)} ({percentage(r['conditional_probability'])})" for r in shown
     ]
     hidden_count = route_count - len(shown)
     if hidden_count > 0:
@@ -2497,9 +2496,7 @@ def entry_routes_section(
             mixture = chapter.get('entry_opening_sources', {}).get(row['position'], [])
             if mixture:
                 labels = [refs.opening_label(item) for item in mixture]
-                source = SourceCell(
-                    str(source), labels[0], 'Also: ' + '; '.join(labels[1:]) if len(labels) > 1 else ''
-                )
+                source = SourceCell(str(source), labels[0], 'Also: ' + '; '.join(labels[1:]) if len(labels) > 1 else '')
             return [
                 _entry_routes_cell(row, refs, min_share=min_share),
                 source,
