@@ -270,7 +270,7 @@ def branch_spread_section(scope: JsonObject | None, level: str = '###', anchor: 
             ['Measure', 'Value'],
             [['Total branch spread', spread_display(spread, False)]]
             + [
-                [name, percentage(spread.get(field))]
+                [name, bounded(spread.get(field), spread.get(f'{field}_bounds'))]
                 for name, field in (
                     ('Between stopping positions', 'between_position_deviation'),
                     ('Between arrival cohorts at the same position', 'within_position_deviation'),
@@ -279,14 +279,19 @@ def branch_spread_section(scope: JsonObject | None, level: str = '###', anchor: 
             + [
                 [
                     'Outcome volatility (0%-100%)',
-                    percentage(4 * spread['outcome_variance'])
-                    if spread.get('outcome_variance') is not None
-                    else 'unresolved',
+                    bounded(
+                        4 * spread['outcome_variance'] if spread.get('outcome_variance') is not None else None,
+                        [4 * b for b in spread['outcome_variance_bounds']]
+                        if spread.get('outcome_variance_bounds')
+                        else None,
+                    ),
                 ],
                 [
                     'Branch share of outcome variance',
                     percentage(spread['variance'] / spread['outcome_variance'])
                     if spread.get('outcome_variance') and spread.get('variance') is not None
+                    else bounded(None, spread['branch_share_bounds'])
+                    if spread.get('branch_share_bounds')
                     else 'n/a',
                 ],
             ],
@@ -1165,9 +1170,17 @@ def transpositions_section(
                         percentage(h['reach']) + f"<br>Extra {percentage(h['transposition_reach'])}",
                         f"{h['incoming_routes']:,}",
                         f"{h['reused_own_moves']:,}",
-                        percentage(h['repertoire_score'])
+                        bounded_score(h, 'repertoire_score')
                         + (
-                            f"<br>Delta {score_points(h['delta_pp'], signed=True)}" if h['delta_pp'] is not None else ''
+                            '<br>Delta '
+                            + bounded_delta_points(
+                                h['repertoire_score'],
+                                h.get('database_score'),
+                                score_bounds(h, 'repertoire_score'),
+                            )
+                            if h['delta_pp'] is not None
+                            or (score_bounds(h, 'repertoire_score') and h.get('database_score') is not None)
+                            else ''
                         ),
                     ]
                     for h in hubs

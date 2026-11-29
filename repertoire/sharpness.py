@@ -27,6 +27,29 @@ def sharpness(win: float, draw: float, loss: float) -> float:
     return min(100.0, 100 * (4 * win * loss + draw * (win + loss)))
 
 
+def sharpness_bounds(win: float, draw: float, loss: float, unresolved: float) -> list[float]:
+    """Bounds on normalized outcome variance (0-100) when unresolved games may end as wins, draws or losses."""
+    total = win + draw + loss + unresolved
+    if any(not math.isfinite(p) or p < -1e-12 for p in (win, draw, loss, unresolved)) or not math.isclose(
+        total, 1.0, abs_tol=1e-9
+    ):
+        raise ValueError('Sharpness bounds require a normalized WDL + unresolved distribution')
+    win, draw, loss, unresolved = (max(0.0, p) / total for p in (win, draw, loss, unresolved))
+    if unresolved <= 0:
+        value = sharpness(win, draw, loss)
+        return [value, value]
+    # Outcome variance is concave in the unresolved (win, draw, loss) split, so its minimum lies at one of
+    # the three pure-outcome vertices and its maximum puts unresolved games on wins and losses.
+    low = min(
+        sharpness(min(1.0, win + unresolved), draw, loss),
+        sharpness(win, min(1.0, draw + unresolved), loss),
+        sharpness(win, draw, min(1.0, loss + unresolved)),
+    )
+    wins = min(max(0.5 - (win + draw / 2), 0.0), unresolved)
+    high = sharpness(min(1.0, win + wins), draw, max(0.0, loss + unresolved - wins))
+    return [low, high]
+
+
 def stopping_wdl(counts: Sequence[int], color: bool, fixed: float | None = None) -> np.ndarray:
     """Owner-relative WDL; absent observations retain unresolved probability."""
     if fixed is not None:
@@ -52,6 +75,8 @@ def summarize(distribution: Iterable[float]) -> JsonObject:
     result: JsonObject = dict(zip(FIELDS, (win, draw, loss, unresolved)))
     result['resolved_score'] = win + draw / 2
     result['sharpness'] = sharpness(win, draw, loss) if unresolved == 0 else None
+    if unresolved > 0:
+        result['sharpness_bounds'] = sharpness_bounds(win, draw, loss, unresolved)
     return result
 
 

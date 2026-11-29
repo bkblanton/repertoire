@@ -172,14 +172,21 @@ def test_chapters_sharing_a_move_compete_further_down(tmp_path, monkeypatch):
     assert result['groups'][0]['improving']['combinations'] == 3
 
 
-def test_entry_change_is_unresolved_when_the_current_entry_score_is(tmp_path, monkeypatch):
-    # No games after 3.Nd2 leave the current score at 1.e4 unresolved; 3.Bd3 resolves it.
+def test_entry_change_is_bounded_when_the_current_entry_score_is_partially_unresolved(tmp_path, monkeypatch):
+    # No games after 3.Nd2 leave the current entry score completely unresolved ([0, 1]) and the overall score
+    # partly unresolved ([0.275, 0.775]); 3.Bd3 resolves both.
     result, page = run(tmp_path, monkeypatch, SCHLECHTER, empty=['e4 e6 d4 d5 Nd2'])
     scenarios = result['scenarios']
     assert scenarios['current']['entry_score'] is None
-    assert scenarios['improving']['entry_score'] is not None
+    assert scenarios['current']['entry_score_bounds'] == pytest.approx([0.0, 1.0])
+    assert scenarios['current']['score_bounds'] == pytest.approx([0.275, 0.775])
+    assert scenarios['improving']['entry_score'] == pytest.approx(0.7)
     assert scenarios['improving']['entry_change'] is None
-    assert 'unresolved' in page.read_text(encoding='utf-8')
+    assert scenarios['improving']['entry_change_bounds'] == pytest.approx([-0.3, 0.7])
+    text = page.read_text(encoding='utf-8')
+    assert '0.0% to 100.0% (bounds)' in text
+    assert '27.5% to 77.5% (bounds)' in text
+    assert '-30.00% to +70.00% (bounds)' in text
 
 
 def test_decisions_follow_each_chapter_against_the_repertoire(tmp_path):

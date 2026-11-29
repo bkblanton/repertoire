@@ -20,7 +20,7 @@ from .model import Evidence, arrival_moves, move_counts, prepare
 from .openings import name_flow
 from .preparation import Evaluator, chess_facts
 from .schema import JsonObject, Position
-from .spread import assert_outcomes, recursive_spread, stopping_counts, stopping_spread
+from .spread import assert_outcomes, recursive_spread, stopping_counts, stopping_spread, variance_bounds
 from .spread import mixture as spread_mixture
 from .status import Status
 from .uncertainty import METHOD as UNCERTAINTY_METHOD
@@ -66,7 +66,7 @@ def branch_score_spread(stops: Iterable[JsonObject], expected: float | None = No
     stops = [r for r in stops if r['reach'] > 0]
     mass = sum(r['reach'] for r in stops)
     known = sum(r['reach'] for r in stops if r['score'] is not None)
-    if not stops or not math.isclose(mass, 1.0, abs_tol=1e-10) or known < 1 - 1e-10:
+    if not stops or not math.isclose(mass, 1.0, abs_tol=1e-10):
         return dict(
             status=Status.UNRESOLVED_STOPPING_EVIDENCE,
             standard_deviation=None,
@@ -75,9 +75,6 @@ def branch_score_spread(stops: Iterable[JsonObject], expected: float | None = No
             resolved_mass=known,
             mean_score=None,
         )
-    mean = sum(r['reach'] * r['score'] for r in stops)
-    if expected is not None and not math.isclose(mean, expected, abs_tol=1e-10):
-        raise AssertionError('Branch-score mean does not reproduce repertoire score')
     groups: defaultdict[tuple[Any, ...], list[JsonObject]] = defaultdict(list)
     for row in stops:
         # Residual buckets have no exact next board, and stay separate.
@@ -87,6 +84,49 @@ def branch_score_spread(stops: Iterable[JsonObject], expected: float | None = No
             else (row['position'], row['type'], row.get('parent_position'), row.get('move'))
         )
         groups[identity].append(row)
+    if known < 1 - 1e-10:
+        within_lo = within_hi = 0.0
+        for rows in groups.values():
+            resolved = [r for r in rows if r['score'] is not None]
+            unresolved_rows = [r for r in rows if r['score'] is None]
+            w_res = sum(r['reach'] for r in resolved)
+            w_unres = sum(r['reach'] for r in unresolved_rows)
+            w_tot = w_res + w_unres
+            if not w_tot:
+                continue
+            if not unresolved_rows:
+                local = sum(r['reach'] * r['score'] for r in resolved) / w_res
+                v = sum(r['reach'] * (r['score'] - local) ** 2 for r in resolved)
+                within_lo += v
+                within_hi += v
+            elif not resolved:
+                if len(unresolved_rows) > 1:
+                    within_hi += 0.25 * w_unres
+            else:
+                first_g = sum(r['reach'] * r['score'] for r in resolved)
+                second_g = sum(r['reach'] * r['score'] ** 2 for r in resolved)
+                lo_g, hi_g = variance_bounds([w_res / w_tot, first_g / w_tot, second_g / w_tot])
+                within_lo += w_tot * lo_g
+                within_hi += w_tot * hi_g
+        first_all = sum(r['reach'] * r['score'] for r in stops if r['score'] is not None)
+        second_all = sum(r['reach'] * r['score'] ** 2 for r in stops if r['score'] is not None)
+        total_lo, total_hi = variance_bounds([known, first_all, second_all])
+        between_lo = 0.0 if total_lo - within_hi < 1e-15 else total_lo - within_hi
+        between_hi = 0.0 if total_hi - within_lo < 1e-15 else total_hi - within_lo
+        return dict(
+            status=Status.UNRESOLVED_STOPPING_EVIDENCE,
+            standard_deviation=None,
+            standard_deviation_bounds=[math.sqrt(total_lo), math.sqrt(total_hi)],
+            between_position_deviation=None,
+            between_position_deviation_bounds=[math.sqrt(between_lo), math.sqrt(between_hi)],
+            within_position_deviation=None,
+            within_position_deviation_bounds=[math.sqrt(max(0.0, within_lo)), math.sqrt(max(0.0, within_hi))],
+            resolved_mass=known,
+            mean_score=None,
+        )
+    mean = sum(r['reach'] * r['score'] for r in stops)
+    if expected is not None and not math.isclose(mean, expected, abs_tol=1e-10):
+        raise AssertionError('Branch-score mean does not reproduce repertoire score')
     between = within = 0.0
     for rows in groups.values():
         weight = sum(r['reach'] for r in rows)

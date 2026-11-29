@@ -128,9 +128,13 @@ def test_mixtures_carry_spread_bounds_and_display_them():
     partial = mixture([(0.5, stopping_counts([0, 0, 0], True)), (0.5, stopping_counts([1, 0, 0], True))])
     assert partial['moments'] == pytest.approx([0.5, 0.5, 0.5])
     assert partial['standard_deviation_bounds'] == pytest.approx([0.0, 0.5])
+    assert partial['outcome_variance_bounds'] == pytest.approx([0.0, 0.25])
+    assert partial['branch_share_bounds'] == pytest.approx([0.0, 1.0])
     # Bounds mix through further levels, such as chapter entries and the two colors.
     outer = mixture([(0.5, partial), (0.5, resolved)])
     assert outer['moments'] == pytest.approx([0.75, 0.5, 0.5])
+    assert outer['outcome_variance_bounds'][0] <= outer['outcome_variance_bounds'][1]
+    assert 0.0 <= outer['branch_share_bounds'][0] <= outer['branch_share_bounds'][1] <= 1.0
     assert spread_display(outer, False) == '{:.1f}% to {:.1f}% (bounds)'.format(
         *(100 * math.sqrt(v) for v in variance_bounds([0.75, 0.5, 0.5]))
     )

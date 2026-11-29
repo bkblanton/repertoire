@@ -247,7 +247,9 @@ def transposition_hubs(
         primary_reach = ranked[0][1].total_reach
         extra_reach = max(0.0, total_reach - primary_reach)
         reused = set().union(*(own_descendants[n] for n in target_nodes))
-        rep_score = float(values[rep_k][KNOWN]) if values[rep_k][UNKNOWN] == 0 else None
+        known, unknown = float(values[rep_k][KNOWN]), float(values[rep_k][UNKNOWN])
+        rep_score = known if unknown == 0 else None
+        rep_score_bounds = [known, known + unknown] if unknown > 0 else None
         if model[rep_k].mode == 'opponent' and tp in evidence:
             db_counts: list[int] | None = counts(evidence[tp])
         else:
@@ -278,6 +280,7 @@ def transposition_hubs(
                 incoming_routes=len(edges),
                 reused_own_moves=len(reused),
                 repertoire_score=rep_score,
+                repertoire_score_bounds=rep_score_bounds,
                 database_score=db_score,
                 delta_pp=delta_pp,
                 arrivals=arrival_rows,

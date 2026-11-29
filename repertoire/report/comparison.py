@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from ..schema import JsonObject, Position
 from .format import (
+    bounded,
     centipawn_delta,
     display,
     escape,
@@ -48,12 +49,25 @@ def change(value: float | None, digits: int = 2) -> str:
     return score_points(None if value is None else 100 * value, digits, signed=True)
 
 
-def headline(after: float | None, before: float | None) -> str:
+def headline(after: float | None, before: float | None, change_bounds: Sequence[float] | None = None) -> str:
     """A whole-repertoire change, with its centipawn translation as in the main report's headlines."""
+    if change_bounds:
+        return bounded(None, change_bounds, lambda v: change(v, 2))
     cp = centipawn_delta(after, before)
     return change(None if after is None or before is None else after - before) + (
         '' if cp is None else f' ({number(cp, 0, signed=True)} cp)'
     )
+
+
+def bounded_change(value: float | None, change_bounds: Sequence[float] | None, digits: int = 2) -> str:
+    return bounded(None if change_bounds else value, change_bounds, lambda v: change(v, digits))
+
+
+def scenario_score(scenario: JsonObject) -> str:
+    score_b = scenario.get('score_bounds')
+    if not score_b and scenario.get('score') is not None and scenario.get('unresolved_mass'):
+        score_b = [scenario['score'], scenario['score'] + scenario['unresolved_mass']]
+    return bounded(None if score_b else scenario['score'], score_b)
 
 
 def bounds(interval: Sequence[float] | None) -> str:
@@ -139,10 +153,13 @@ def scenario_table(data: JsonObject) -> list[str]:
         first = key == 'current'
         row = [name]
         if has_entry:
-            row += [percentage(s['entry_score']), '' if first else change(s['entry_change'])]
+            row += [
+                bounded(s['entry_score'], s.get('entry_score_bounds')),
+                '' if first else bounded_change(s['entry_change'], s.get('entry_change_bounds')),
+            ]
         row += [
-            percentage(s['score']),
-            '' if first else headline(s['score'], scenarios['current']['score']),
+            scenario_score(s),
+            '' if first else headline(s['score'], scenarios['current']['score'], s.get('change_bounds')),
             '' if first else bounds(s['interval']),
         ]
         rows.append(row)
@@ -190,9 +207,9 @@ def decision_rows(data: JsonObject, page: str | Path) -> list[str]:
                     where,
                     percentage(d['reach']) if i == 0 and d['reach'] is not None else '',
                     option_name(option, page),
-                    percentage(option['score']),
-                    '' if i == 0 else change(option['change'], 1),
-                    '' if i == 0 else change(option['overall_change']),
+                    bounded(option['score'], option.get('score_bounds')),
+                    '' if i == 0 else bounded_change(option['change'], option.get('change_bounds'), 1),
+                    '' if i == 0 else bounded_change(option['overall_change'], option.get('overall_change_bounds')),
                     '' if i == 0 else bounds(option['interval']),
                     '<br>'.join(mark),
                 ]
@@ -221,7 +238,10 @@ def preparation_table(data: JsonObject) -> list[str]:
         [
             ['Prepared depth (opponent moves answered)', *[number(m.get('expected_answers')) for m in metrics]],
             ['Own moves to know', *[f"{m['distinct_decisions']:,}" if m else 'unavailable' for m in metrics]],
-            ['Equivalent gap reach', *[percentage(m.get('equivalent_gap_reach')) for m in metrics]],
+            [
+                'Equivalent gap reach',
+                *[bounded(m.get('equivalent_gap_reach'), m.get('equivalent_gap_reach_bounds')) for m in metrics],
+            ],
             ['Largest single gap', *[percentage(m.get('largest_gap_reach')) for m in metrics]],
             ['Effective opponent replies', *[number(m.get('effective_replies')) for m in metrics]],
             ['Opponent rating of score evidence', *[opponent_rating(m.get('opponent_rating')) for m in metrics]],
@@ -294,18 +314,30 @@ def decision_section(d: JsonObject, data: JsonObject, page: str | Path) -> list[
         '',
     ]
     for option in d['options'][1:]:
-        if option['score'] is None or yours['score'] is None:
+        if (option['score'] is None and not option.get('score_bounds')) or (
+            yours['score'] is None and not yours.get('score_bounds')
+        ):
             continue
         sentence = (
-            f"{escape(option['label'])} scores {percentage(option['score'])} here against "
-            f"{percentage(yours['score'])} for {escape(yours['label'])} ({change(option['change'], 1)})."
+            f"{escape(option['label'])} scores {bounded(option['score'], option.get('score_bounds'))} here against "
+            f"{bounded(yours['score'], yours.get('score_bounds'))} for {escape(yours['label'])} "
+            f"({bounded_change(option['change'], option.get('change_bounds'), 1)})."
         )
         if option['database_score'] is not None and yours['database_score'] is not None:
+            opt_prep = bounded_change(
+                None if option['score'] is None else option['score'] - option['database_score'],
+                [b - option['database_score'] for b in option['score_bounds']] if option.get('score_bounds') else None,
+                1,
+            )
+            your_prep = bounded_change(
+                None if yours['score'] is None else yours['score'] - yours['database_score'],
+                [b - yours['database_score'] for b in yours['score_bounds']] if yours.get('score_bounds') else None,
+                1,
+            )
             sentence += (
                 f" In the database alone {escape(option['label'])} scores {percentage(option['database_score'])} and "
                 f"{escape(yours['label'])} {percentage(yours['database_score'])}, so preparation adds "
-                f"{change(option['score'] - option['database_score'], 1)} and "
-                f"{change(yours['score'] - yours['database_score'], 1)}."
+                f"{opt_prep} and {your_prep}."
             )
         text += [sentence, '']
     options = d['options']
@@ -316,8 +348,14 @@ def decision_section(d: JsonObject, data: JsonObject, page: str | Path) -> list[
     text += table(
         ['Measure', *[option_name(o, page) for o in options]],
         [
-            ['Repertoire score here', *[percentage(o['score']) for o in options]],
-            [f'{color} repertoire change', *['' if not o['index'] else change(o['overall_change']) for o in options]],
+            ['Repertoire score here', *[bounded(o['score'], o.get('score_bounds')) for o in options]],
+            [
+                f'{color} repertoire change',
+                *[
+                    '' if not o['index'] else bounded_change(o['overall_change'], o.get('overall_change_bounds'))
+                    for o in options
+                ],
+            ],
             [
                 '95% interval of the change here',
                 *['' if not o['index'] else bounds(o['interval']) for o in options],
@@ -333,7 +371,16 @@ def decision_section(d: JsonObject, data: JsonObject, page: str | Path) -> list[
             ],
             ['Prepared depth (opponent moves answered)', *metric('expected_answers', number)],
             ['Own moves to know', *metric('distinct_decisions', lambda v: 'unavailable' if v is None else f'{v:,}')],
-            ['Equivalent gap reach', *metric('equivalent_gap_reach', percentage)],
+            [
+                'Equivalent gap reach',
+                *[
+                    bounded(
+                        (o['metrics'] or {}).get('equivalent_gap_reach'),
+                        (o['metrics'] or {}).get('equivalent_gap_reach_bounds'),
+                    )
+                    for o in options
+                ],
+            ],
             ['Largest single gap', *metric('largest_gap_reach', percentage)],
             ['Effective opponent replies', *metric('effective_replies', number)],
             ['Opponent rating of score evidence', *metric('opponent_rating', opponent_rating)],
@@ -348,7 +395,7 @@ def decision_section(d: JsonObject, data: JsonObject, page: str | Path) -> list[
                 escape(r['san']),
                 percentage(r['share']),
                 'Yes' if r['prepared'] else 'No',
-                percentage(r['score']),
+                bounded(r['score'], r.get('score_bounds')),
                 f"{r['games']:,}",
             ]
             for r in option['replies']

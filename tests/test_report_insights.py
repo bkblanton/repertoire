@@ -46,7 +46,16 @@ def test_branch_spread_separates_transposed_cohorts_and_preserves_duplicates():
     assert result['within_position_deviation'] == 0
     split = [stop(0.25, 0.2, 'same'), stop(0.25, 0.2, 'same'), rows[1]]
     assert branch_score_spread(split, 0.5)['standard_deviation'] == result['standard_deviation']
-    assert branch_score_spread([stop(0.5, None, 'unknown'), stop(0.5, 0.8, 'known')])['standard_deviation'] is None
+    partial = branch_score_spread([stop(0.5, None, 'unknown'), stop(0.5, 0.8, 'known')])
+    assert partial['standard_deviation'] is None
+    assert partial['between_position_deviation_bounds'] == pytest.approx([0.0, math.sqrt(0.17)])
+    assert partial['within_position_deviation_bounds'] == pytest.approx([0.0, 0.0])
+
+    # Mixed resolved + unresolved within the same stopping position bounds both components.
+    mixed = branch_score_spread([stop(0.25, 0.2, 'same'), stop(0.25, 0.8, 'same'), stop(0.5, None, 'other')])
+    assert mixed['within_position_deviation_bounds'] == pytest.approx([math.sqrt(0.045), math.sqrt(0.045)])
+    assert mixed['between_position_deviation_bounds'][0] == pytest.approx(0.0)
+    assert mixed['between_position_deviation_bounds'][1] == pytest.approx(math.sqrt(0.125))
 
 
 def test_move_gain_components_sum_even_when_the_database_move_hurts():

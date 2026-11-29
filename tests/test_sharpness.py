@@ -2,7 +2,7 @@ import pytest
 from helpers import data, graph, position
 
 from repertoire.preparation import Evaluator, chess_facts
-from repertoire.sharpness import recursive_wdl, scope_outcomes, sharpness, stopping_wdl
+from repertoire.sharpness import recursive_wdl, scope_outcomes, sharpness, sharpness_bounds, stopping_wdl
 
 
 @pytest.mark.parametrize(
@@ -88,6 +88,7 @@ def test_black_perspective_and_missing_outcomes(tmp_path):
     result = scope_outcomes(Evaluator(g, False, evidence, chess_facts(g, False, evidence)), {root: 1.0})
     assert result['unresolved_probability'] == 1.0
     assert result['sharpness'] is None
+    assert result['sharpness_bounds'] == pytest.approx([0.0, 100.0])
 
 
 def test_partially_unresolved_wdl_is_not_renormalized(tmp_path):
@@ -102,6 +103,19 @@ def test_partially_unresolved_wdl_is_not_renormalized(tmp_path):
     assert result['loss_probability'] == pytest.approx(0.14)
     assert result['resolved_score'] == pytest.approx(0.06)
     assert result['sharpness'] is None
+    assert result['sharpness_bounds'] == pytest.approx(sharpness_bounds(0.06, 0.0, 0.14, 0.8))
+
+
+def test_sharpness_bounds_bracket_every_unresolved_wdl_split():
+    win, draw, loss, unresolved = 0.2, 0.3, 0.1, 0.4
+    low, high = sharpness_bounds(win, draw, loss, unresolved)
+    for i in range(21):
+        for j in range(21 - i):
+            wu, du = unresolved * i / 20, unresolved * j / 20
+            lu = unresolved - wu - du
+            val = sharpness(win + wu, draw + du, loss + lu)
+            assert low - 1e-9 <= val <= high + 1e-9
+    assert sharpness_bounds(0.5, 0.0, 0.5, 0.0) == pytest.approx([100.0, 100.0])
 
 
 @pytest.mark.parametrize('fixed, expected', [(1.0, [1, 0, 0, 0]), (0.5, [0, 1, 0, 0]), (0.0, [0, 0, 1, 0])])

@@ -8,7 +8,7 @@ from .board_cache import position_of
 from .evaluate import fold
 from .model import Branch
 from .schema import JsonObject, Position
-from .sharpness import stopping_wdl, summarize
+from .sharpness import sharpness_bounds, stopping_wdl, summarize
 
 if TYPE_CHECKING:
     from .preparation import Evaluator
@@ -30,11 +30,24 @@ def variance_bounds(moments: Sequence[float]) -> list[float]:
 
 
 def with_bounds(value: JsonObject) -> JsonObject:
-    """Add standard-deviation bounds to a spread left unresolved by missing stopping evidence."""
+    """Add spread, outcome-volatility and branch-share bounds when missing evidence leaves them unresolved."""
     moments = value.get('moments')
     if value['variance'] is None and moments is not None:
         low, high = variance_bounds(moments)
         value['standard_deviation_bounds'] = [math.sqrt(low), math.sqrt(high)]
+        unresolved = max(0.0, 1 - moments[0])
+        resolved_within = value.get('resolved_within_outcome_variance')
+        if resolved_within is not None:
+            w_lo, w_hi = max(0.0, float(resolved_within)), max(0.0, float(resolved_within) + 0.25 * unresolved)
+            if high + w_lo > 0:
+                value['branch_share_bounds'] = [
+                    low / (low + w_hi) if low + w_hi > 0 else 0.0,
+                    high / (high + w_lo),
+                ]
+    wdl = value.get('wdl')
+    if value.get('outcome_variance') is None and wdl is not None:
+        lo, hi = sharpness_bounds(*wdl)
+        value['outcome_variance_bounds'] = [lo / 400, hi / 400]
     return value
 
 
@@ -43,16 +56,25 @@ def stopping_spread(outcomes: JsonObject) -> JsonObject:
     unresolved = outcomes['unresolved_probability']
     known = unresolved == 0
     score = outcomes['resolved_score']
+    within = outcomes['sharpness'] / 400 if known else 0.0
+    wdl = [
+        outcomes['win_probability'],
+        outcomes['draw_probability'],
+        outcomes['loss_probability'],
+        unresolved,
+    ]
     return with_bounds(
         dict(
             mean_score=score if known else None,
             variance=0.0 if known else None,
             standard_deviation=0.0 if known else None,
-            within_stop_outcome_variance=outcomes['sharpness'] / 400 if known else None,
-            outcome_variance=outcomes['sharpness'] / 400 if known else None,
+            within_stop_outcome_variance=within if known else None,
+            resolved_within_outcome_variance=within,
+            outcome_variance=within if known else None,
             resolved_mass=1 - unresolved,
             # A stop is one score, so a partly unresolved stop counts as wholly unresolved here.
             moments=[1.0, score, score**2] if known else [0.0, 0.0, 0.0],
+            wdl=wdl,
             immediate_variance=None,
             immediate_standard_deviation=None,
             basis='stopping score; no modeled future replies',
@@ -70,10 +92,20 @@ def mixture(parts: Iterable[tuple[float, JsonObject]], expected: float | None = 
     mass = sum(p for p, _ in parts)
     known = sum(p * child['resolved_mass'] for p, child in parts)
     complete = bool(parts) and math.isclose(mass, 1.0, abs_tol=1e-10)
-    # Moments are linear in the mixture weights, so they mix exactly even where some evidence is unresolved.
+    # Moments and WDL are linear in the mixture weights, so they mix exactly even where some evidence is unresolved.
     moments = (
         [sum(p * child['moments'][i] for p, child in parts) for i in range(3)]
         if complete and all(child.get('moments') is not None for _, child in parts)
+        else None
+    )
+    wdl = (
+        [sum(p * child['wdl'][i] for p, child in parts) for i in range(4)]
+        if complete and all(child.get('wdl') is not None for _, child in parts)
+        else None
+    )
+    resolved_within = (
+        sum(p * child['resolved_within_outcome_variance'] for p, child in parts)
+        if complete and all(child.get('resolved_within_outcome_variance') is not None for _, child in parts)
         else None
     )
     if not complete or any(child['variance'] is None for _, child in parts):
@@ -83,9 +115,11 @@ def mixture(parts: Iterable[tuple[float, JsonObject]], expected: float | None = 
                 variance=None,
                 standard_deviation=None,
                 within_stop_outcome_variance=None,
+                resolved_within_outcome_variance=resolved_within,
                 outcome_variance=None,
                 resolved_mass=known,
                 moments=moments,
+                wdl=wdl,
                 immediate_variance=None,
                 immediate_standard_deviation=None,
                 basis='unresolved entry or stopping evidence',
@@ -107,9 +141,11 @@ def mixture(parts: Iterable[tuple[float, JsonObject]], expected: float | None = 
         local_variance=local,
         future_variance=future,
         within_stop_outcome_variance=within,
+        resolved_within_outcome_variance=within,
         outcome_variance=variance + within,
         resolved_mass=known,
         moments=moments,
+        wdl=wdl,
         immediate_variance=None,
         immediate_standard_deviation=None,
         basis='recursive prepared continuations',

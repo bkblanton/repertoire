@@ -33,7 +33,7 @@ from .alternatives import (
     repertoire_reference,
     required_tables,
 )
-from .board_cache import STARTING_POSITION, canonical, children, fen_number, move_text, san, turn
+from .board_cache import STARTING_POSITION, canonical, children, fen_number, move_text, position_of, san, turn
 from .chapter_order import apply_order, saved_order_for_score
 from .character import scope_metrics
 from .context import DEFAULT_CACHE, AnalysisContext, file_sha256
@@ -358,12 +358,42 @@ class Comparison:
     def root(self, scenario: Scenario) -> float:
         return sum(w * scenario.values[k][KNOWN] for k, w in self.roots.items())
 
+    def root_bounds(self, scenario: Scenario) -> list[float] | None:
+        u = float(sum(w * scenario.values[k][UNKNOWN] for k, w in self.roots.items()))
+        if u > 0:
+            low = self.root(scenario)
+            return [low, low + u]
+        return None
+
     def value(self, scenario: Scenario, k: Position) -> float | None:
         """Score at a board; without preparation there, the board's own database score."""
         if k in scenario.values:
             v = scenario.values[k]
             return float(v[KNOWN]) if v[UNKNOWN] == 0 else None
         return score(counts(self.evidence[k]), self.color) if k in self.evidence else None
+
+    def value_bounds(self, scenario: Scenario, k: Position) -> list[float] | None:
+        """Conditional score bounds when unresolved evidence prevents a point score at `k`."""
+        if k in scenario.values:
+            v = scenario.values[k]
+            return [float(v[KNOWN]), float(v[KNOWN] + v[UNKNOWN])] if v[UNKNOWN] > 0 else None
+        return None
+
+    def change_bounds(self, scenario: Scenario, base: Scenario, starts: Weights) -> list[float] | None:
+        """Tight bounds on `score(scenario) - score(base)` from `starts`, cancelling shared unresolved stops."""
+        if any(k not in s.values for s in (scenario, base) for k in starts):
+            return None
+        u_scen = _unresolved_stops(scenario, starts)
+        u_base = _unresolved_stops(base, starts)
+        keys = set(u_scen) | set(u_base)
+        if not keys:
+            return None
+        added = sum(max(0.0, u_scen.get(k, 0.0) - u_base.get(k, 0.0)) for k in keys)
+        removed = sum(max(0.0, u_base.get(k, 0.0) - u_scen.get(k, 0.0)) for k in keys)
+        if added <= 1e-15 and removed <= 1e-15:
+            return None
+        delta = sum(w * (scenario.values[k][KNOWN] - base.values[k][KNOWN]) for k, w in starts.items())
+        return [float(delta - removed), float(delta + added)]
 
     def choice_for(self, decision: Decision, index: int) -> Choice:
         """Choose `index` at `decision`, with every enclosing option chosen so the decision applies."""
@@ -448,10 +478,12 @@ class Comparison:
             )
         return dict(
             score=float(value[0]) if value[1] == 0 else None,
+            score_bounds=[float(value[0]), float(value[0] + value[1])] if value[1] > 0 else None,
             expected_answers=evaluator.answers({start: 1.0}),
             expected_moves=float(value[2]),
             distinct_decisions=result['reuse']['reachable_distinct_decisions'],
             equivalent_gap_reach=result['gap_coverage']['equivalent_gap_reach'],
+            equivalent_gap_reach_bounds=result['gap_coverage'].get('equivalent_gap_reach_bounds'),
             largest_gap_reach=result['gap_coverage']['largest_gap_reach'],
             effective_replies=result['predictability']['effective_replies'],
             sparse_mass=sum(r['reach'] for r in result['stopping_outcomes'] if r.get('sparse')),
@@ -491,6 +523,11 @@ class Comparison:
                     share=p,
                     prepared=b.target is not None,
                     score=(float(value[KNOWN]) if value[UNKNOWN] == 0 else None) if value is not None else s,
+                    score_bounds=(
+                        [float(value[KNOWN]), float(value[KNOWN] + value[UNKNOWN])] if value[UNKNOWN] > 0 else None
+                    )
+                    if value is not None
+                    else None,
                     games=sum(b.counts),
                 )
             )
@@ -567,6 +604,39 @@ def label(position: Position, move: str | tuple[str, ...] | None) -> str:
     return san(position, move)
 
 
+def _unresolved_stops(scenario: Scenario, starts: Weights) -> dict[tuple[Position, str | None], float]:
+    """Reach of each unresolved stopping event `(position, move)` from `starts`."""
+    reach = reaches(scenario.model, scenario.order, scenario.raw, starts)
+    stops: dict[tuple[Position, str | None], float] = {}
+    for k, mass in reach.items():
+        if mass <= 0:
+            continue
+        pos = position_of(k)
+        for branch, (prob, _) in zip(scenario.model[k].branches, scenario.raw[k]):
+            if prob <= 0 or branch.target is not None:
+                continue
+            if branch.fixed_score is None and not sum(branch.counts):
+                key = (pos, branch.move)
+                stops[key] = stops.get(key, 0.0) + mass * prob
+    return stops
+
+
+def _diff_bounds(
+    after: float | None,
+    after_bounds: Sequence[float] | None,
+    before: float | None,
+    before_bounds: Sequence[float] | None,
+) -> list[float] | None:
+    """Bounds on `after - before` when either side is bounded rather than a point value."""
+    if after is not None and before is not None:
+        return None
+    a = [after, after] if after is not None else after_bounds
+    b = [before, before] if before is not None else before_bounds
+    if not a or not b:
+        return None
+    return [a[0] - b[1], a[1] - b[0]]
+
+
 def analyze(
     analysis: AnalysisContext,
     games: list[chess.pgn.Game],
@@ -633,16 +703,26 @@ def analyze(
         )
 
     current_entry = comparison.value(current, comparison.entry)
+    current_entry_bounds = comparison.value_bounds(current, comparison.entry)
 
     def summary(scenario: Scenario) -> JsonObject:
         root = comparison.root(scenario)
+        root_b = comparison.root_bounds(scenario)
         entry = comparison.value(scenario, comparison.entry)
+        entry_b = comparison.value_bounds(scenario, comparison.entry)
+        entry_change_b = comparison.change_bounds(scenario, current, {comparison.entry: 1.0})
+        if entry_change_b is None and (entry is None or current_entry is None):
+            entry_change_b = _diff_bounds(entry, entry_b, current_entry, current_entry_bounds)
         return dict(
             score=root,
+            score_bounds=root_b,
             unresolved_mass=float(sum(w * scenario.values[k][UNKNOWN] for k, w in comparison.roots.items())),
             entry_score=entry,
+            entry_score_bounds=entry_b,
             change=root - comparison.root(current),
+            change_bounds=comparison.change_bounds(scenario, current, comparison.roots),
             entry_change=None if entry is None or current_entry is None else entry - current_entry,
+            entry_change_bounds=entry_change_b,
             interval=comparison.interval(scenario, comparison.roots),
             entry_interval=comparison.interval(scenario, {comparison.entry: 1.0}),
             entry_metrics=comparison.metrics(scenario, comparison.entry),
@@ -669,6 +749,7 @@ def analyze(
         for index, option in enumerate(d.options):
             scenario = base if index == 0 else singles[d.id, index]
             here = comparison.value(scenario, d.position)
+            here_bounds = comparison.value_bounds(scenario, d.position)
             row = moves.get(option.move) if isinstance(option.move, str) else None
             database = score(counts(row), comparison.color) if row else None
             options.append(
@@ -680,8 +761,13 @@ def analyze(
                     chapters=chapter_entries(comparison, option) if option.source == 'candidate' else [],
                     repertoire_chapters=repertoire_chapters(comparison, d, option.move) if index == 0 else [],
                     score=here,
+                    score_bounds=here_bounds,
                     change=None,
+                    change_bounds=None,
                     overall_change=comparison.root(scenario) - comparison.root(base),
+                    overall_change_bounds=(
+                        None if index == 0 else comparison.change_bounds(scenario, base, comparison.roots)
+                    ),
                     entry_change=None,
                     interval=None if index == 0 else comparison.interval(scenario, {d.position: 1.0}),
                     overall_interval=None if index == 0 else comparison.interval(scenario, comparison.roots),
@@ -693,11 +779,17 @@ def analyze(
                     all=plans['all']['choice'].get(d.id, 0) == index,
                 )
             )
-        reference = options[0]['score']
+        reference, reference_bounds = options[0]['score'], options[0]['score_bounds']
         entry_base = comparison.value(base, comparison.entry)
         for option, index in zip(options, range(len(options))):
             scenario = base if index == 0 else singles[d.id, index]
             option['change'] = None if option['score'] is None or reference is None else option['score'] - reference
+            paired = None if index == 0 else comparison.change_bounds(scenario, base, {d.position: 1.0})
+            option['change_bounds'] = (
+                paired
+                if paired is not None
+                else _diff_bounds(option['score'], option['score_bounds'], reference, reference_bounds)
+            )
             entry_value = comparison.value(scenario, comparison.entry)
             option['entry_change'] = None if entry_value is None or entry_base is None else entry_value - entry_base
         number = fen_number(comparison.candidate.nodes[d.position].fen)
