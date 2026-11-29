@@ -130,18 +130,16 @@ def test_summary_is_narrow_and_new_insights_and_entry_explanations_are_visible(c
     for header in summary.splitlines():
         if header.startswith('| ') and not header.startswith('| ---'):
             assert len(header.strip('|').split('|')) <= 10
-    assert '**Score uncertainty**' in summary and 'Sparse-evidence sensitivity' in summary
-    assert '<summary>Score uncertainty</summary>' not in summary
+    assert '<details>' not in summary
+    assert '**Score uncertainty**' not in summary and 'Evidence and definitions' not in summary
     assert '### Score uncertainty' not in full + summary
     assert 'combined-score-uncertainty' not in full
     assert '### Score and evidence limits' in full
-    uncertainty = summary.split('**Score uncertainty**', 1)[1].split('**Data snapshot**', 1)[0]
-    assert '| Approximate 95% score interval |' in uncertainty
     assert (
         summary.index('| Repertoire |')
         < summary.index('## White repertoire')
-        < summary.index('<summary>Evidence and definitions</summary>')
-        < summary.index('**Score uncertainty**')
+        < summary.index('### Where preparation ends')
+        < summary.index('### Chapters (')
     )
     assert 'Branch score spread' in full and 'Move gain and preparation gain' in full
     page = (path.parent / 'chapters' / 'W1.md').read_text(encoding='utf-8')

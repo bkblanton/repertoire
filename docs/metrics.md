@@ -40,16 +40,17 @@ A few rules hold throughout:
 
 ### The summary
 
-Start with `reports/summary.md`. After the headline scores, each color leads with what to work on:
+Start with `reports/summary.md`. Notices about changed studies or missing analyses appear above the headline scores. After the headline table, each color opens with short summary lines (prepared depth and equivalent gap reach, engine evaluation where preparation ends, and the coverage goal with its trimmed PGN link) followed by three uncollapsed sections:
 
 - **Where preparation ends** groups every unprepared reply by the last prepared position before it, so one row is one study task. *Games leaving prep here* is the share of all games with that color whose preparation ends at that position. *Of games at this position* separates a chapter that simply stops (100%) from rare sidelines at a busy position. Unlike other rankings, these rows do not overlap.
-- **Own moves to review** ranks your moves by how often they are played times how far they fall below the database score of their position.
+- **Alternatives** (shown only when chapters or side variations compete in the same position) lists each competing move with its score, linked to its line-by-line breakdown in the full report (see [Alternatives](#alternatives)).
+- **Chapters** gives the chapter-by-chapter table, linking each chapter to its page and Lichess study chapter.
 
-Collapsed sections follow: where your edge comes from, the most common positions as a tree, chapter comparisons, costly unprepared replies, and preparation and variability. Where chapters compete in the same position, each alternative is listed with its score, linked to its lines in the full report (see [Alternatives](#alternatives)). Saved [comparisons](usage.md#comparing-alternative-preparation) are listed at the end. Notices about changed studies or missing analyses appear above the scores.
+Saved [comparisons](usage.md#comparing-alternative-preparation) are listed at the end, followed by the data snapshot timestamps and filters.
 
 ### The full report, chapter and opening pages
 
-`reports/report.md` holds the detail for both colors: chapter tables, alternatives, where the edge comes from, exit points, positions, openings, vulnerabilities, strengths, the engine view, transpositions (including free transpositions and study consistency warnings), effort and value, gap priorities, depth distributions, correlations, and the glossary (*Definitions and evidence*). Tables state their main caveat in one sentence and link to the glossary instead of repeating it.
+`reports/report.md` holds the detail for both colors: chapter tables, alternatives, where the edge comes from, exit points, positions, openings, vulnerabilities, strengths, the engine view, transpositions (including free transpositions and study consistency warnings), effort and value, gap priorities, depth distributions, saved comparisons, correlations, and the glossary (*Definitions and evidence*). Tables state their main caveat in one sentence and link to the glossary instead of repeating it.
 
 Each chapter has its own page in `reports/chapters/` (`W1.md`, `W2.md`, ... and `B1.md`, `B2.md`, ...). It opens with a table of the chapter's headline figures and a short list of its opponents, preparation, gaps and evidence, then shows where the chapter starts (every entry position and the transposing move orders that reach it), how its first moves compare where they compete with another chapter's, where its edge comes from, its exit points, positions, openings reached, vulnerabilities, strengths, its engine view, transpositions, gaps, and depth. It links to the neighboring chapters and to the chapter on Lichess. `reports/openings/white.md` and `black.md` hold the evidence for each opening.
 
@@ -213,7 +214,7 @@ The full report weighs what your preparation earns against the moves it takes to
 - **Lines to consider pruning.** Dropping one of your moves leaves preparation at that position, so it loses `move reach * gain`, where the gain is the repertoire score after the move minus the database score of the position. It also removes every move of yours that can only be reached through it: the positions it dominates, with transpositions accounted for. Each row is such a move with everything it dominates, ranked by value per move, showing groups of at least three moves. The rows never overlap, because a smaller group inside a listed one is not listed again. Moves that lose score on their own belong to the vulnerability tables instead.
 - **Valuable moves you rarely play.** A move reached with probability `p` per game is missing from your last 100 games with probability `(1 - p) ** 100`. Ranking `reach * gain` by that chance favors moves worth a lot that come up about once per hundred games: common moves are practised in play, and very rare ones are worth little.
 
-The summary's preparation table adds one line: how many of your moves come up less than once in 1,000 games, and their share of the edge. Thinly sampled moves are left out of both lists.
+Thinly sampled moves are left out of both lists.
 
 ### Coverage goal
 
@@ -285,7 +286,7 @@ The full report includes two reach-weighted correlations. Both are point estimat
 
 Tables for positions where you have a prepared move are never fetched, because your move is forced and the score does not need them. The position's database score is therefore pooled from the opponent move rows that lead to it, or its own table at the starting position, and your move's database score is the whole table after it. Where a position is reached by one move order, these are the same games its own table would hold. At a transposition, the position's score counts only the routes in your studies, and the table after your move counts every move order.
 
-Weighted values are percentage points of the score with that color (or entering the chapter): a weighted drag of `0.032%` lowers that score by about 0.032 points. From 1% up they show one decimal; smaller values keep two significant digits, so they never round to zero, down to `<0.0001%`. The summary ranks your moves by reach times gain or drag; the full report ranks them by the gain or drag itself. Intervals on gains and drags combine every table the comparison depends on. **1 in N games** is `1 / reach`: how many games with that color (or entering the chapter) pass before a position comes up once on average.
+Weighted values are percentage points of the score with that color (or entering the chapter): a weighted drag of `0.032%` lowers that score by about 0.032 points. From 1% up they show one decimal; smaller values keep two significant digits, so they never round to zero, down to `<0.0001%`. Own-move rankings in the full report rank by local gain or drag. Intervals on gains and drags combine every table the comparison depends on. **1 in N games** is `1 / reach`: how many games with that color (or entering the chapter) pass before a position comes up once on average.
 
 Chapter rankings are among games that enter the chapter. For a chapter whose moves lost to an alternative, they describe the alternative, not the repertoire you play.
 
@@ -308,4 +309,4 @@ The preparation analysis also keeps a ledger of where each game ends. Each game 
 
 ### Sparse evidence and limits
 
-Strength and vulnerability tables, and their summary highlights, leave out rows flagged sparse in the position, its parent or the position right after. A merged unprepared position is left out if any of its arrivals is sparse. Rows are filtered before display limits are applied, and the JSON keeps every row, including negative drags. Sparse evidence still counts fully in the score. Game counts in the parent table's row describe how often a reply is played; a prepared continuation's score can rest on different, deeper samples.
+Strength and vulnerability tables leave out rows flagged sparse in the position, its parent or the position right after. A merged unprepared position is left out if any of its arrivals is sparse. Rows are filtered before display limits are applied, and the JSON keeps every row, including negative drags. Sparse evidence still counts fully in the score. Game counts in the parent table's row describe how often a reply is played; a prepared continuation's score can rest on different, deeper samples.

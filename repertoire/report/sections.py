@@ -4,7 +4,7 @@ import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import cast
 
 from ..board_cache import children, san
 from ..preparation import line_text
@@ -65,35 +65,6 @@ from .tables import (
     position_label,
     reply_table,
 )
-
-
-def evidence_snapshot(bundles: Sequence[Bundle]) -> list[str]:
-    rows: list[list[str]] = []
-    for bundle in bundles:
-        overall = bundle['report']['overall']
-
-        def score_range(bounds: Sequence[float] | None) -> str:
-            return ' to '.join(percentage(v) for v in bounds) if bounds else 'unavailable'
-
-        rows.append(
-            [
-                bundle['report']['color'].title(),
-                score_range(overall.get('posterior', {}).get('credible_interval_95')),
-                score_range(overall.get('sparse_sensitivity')),
-                percentage(overall.get('sparse_mass')),
-            ]
-        )
-    return [
-        '**Score uncertainty**',
-        '',
-        'The 95% interval covers sampling in the database games. The sparse-evidence range lets every thinly '
-        'sampled outcome take any score from 0% to 100%: a stress test, not an interval. '
-        f'{about("evidence", "Limits and definitions")}.',
-        '',
-        *table(
-            ['Repertoire', 'Approximate 95% score interval', 'Sparse-evidence sensitivity', 'Sparse probability'], rows
-        ),
-    ]
 
 
 def overview(bundles: Sequence[Bundle], headline_only: bool = False) -> list[str]:
@@ -533,11 +504,6 @@ def edge_table(rows: Sequence[JsonObject], scope: JsonObject, refs: Chapters) ->
     )
 
 
-def other_edge_pp(ledger: JsonObject) -> float:
-    """Everything but your moves: move orders at transpositions, theory leaves and finished games."""
-    return ledger['move_orders_pp'] + ledger['theory_leaves_pp'] + ledger['finished_games_pp']
-
-
 def edge_totals(ledger: JsonObject) -> list[str]:
     rows = [[f"Your moves ({ledger['decision_count']:,})", weighted(ledger['decisions_pp'], signed=True)]]
     for key, label in (
@@ -566,30 +532,6 @@ def edge_sentence(ledger: JsonObject, shares: bool = True) -> str:
         f"Your top {ledger['top_decisions']} moves earn {percentage(ledger['top_decisions_pp'] / delta)} of the "
         f'edge, and your moves 2 to 6 earn {percentage(middle / delta)}. {costs}'
     )
-
-
-def summary_edge_section(scope: JsonObject | None, refs: Chapters, color: str, top: int = 5) -> list[str]:
-    ledger = (scope or {}).get('edge') or {}
-    rows = edge_rows(scope, gains=True)[:top]
-    if ledger.get('status') != Status.RESOLVED or not rows:
-        return []
-    return [
-        '<details>',
-        '<summary>Where your edge comes from</summary>',
-        '',
-        'Each of your moves earns how often you play it times its move gain: the database score after the move '
-        f'minus the database score of the position. Unlike other tables, these rows add up. {about("edge")}.',
-        '',
-        *edge_table(rows, cast(JsonObject, scope), refs),
-        f"Your {ledger['decision_count']:,} moves add up to {weighted(ledger['decisions_pp'], signed=True)} "
-        f'and move orders at transpositions to {weighted(other_edge_pp(ledger), signed=True)}, '
-        f"for the delta of {weighted(ledger['delta_pp'], signed=True)}. {edge_sentence(ledger)}",
-        '',
-        f'[All of your edge, move by move](#{color}-edge).',
-        '',
-        '</details>',
-        '',
-    ]
 
 
 def edge_section(
@@ -663,21 +605,6 @@ def arrival_text(arrival: JsonObject, transposition: JsonObject, refs: Chapters)
             refs.move_route(dict(position=parent, move_san=san(parent, arrival['move']), line=arrival['line']))
         )
     return f"{label}: {share} at {percentage(arrival['score'])}"
-
-
-def rare_moves_metric(scope: JsonObject | None) -> list[str] | None:
-    """The summary row on moves met less than once per 1,000 games, as a share of the edge when it is positive."""
-    effort = (scope or {}).get('effort')
-    if not effort:
-        return None
-    rare, total, delta = effort['rare_decisions'], effort['decisions'], effort.get('delta_pp')
-    earned = (
-        f'{percentage(effort["rare_edge_pp"] / delta)} of the edge'
-        if delta is not None and delta > 0
-        else weighted(effort['rare_edge_pp'], signed=True)
-    )
-    games = f'{round(1 / effort["rare_reach"]):,}'
-    return [f'Moves met less than once in {games} games', f'{rare:,} of {total:,}, earning {earned}']
 
 
 def effort_section(
@@ -1407,35 +1334,6 @@ def transpositions_section(
     return [*section(f'{level} Transpositions', anchor), intro, '', *parts]
 
 
-def summary_transposition_warnings_section(bundle: Bundle, refs: Chapters, top: int = 5) -> list[str]:
-    """Collapsible summary of transposition comment warnings and redundant transpositional lines."""
-    trans = (bundle.get('vulnerabilities') or {}).get('overall', {}).get('transpositions') or {}
-    cw = trans.get('comment_warnings', [])
-    rl = trans.get('redundant_lines', [])
-    if not cw and not rl:
-        return []
-    color = bundle['report']['color']
-    total = len(cw) + len(rl)
-    counts = []
-    if cw:
-        counts.append(f'{len(cw)} comment warning' + ('' if len(cw) == 1 else 's'))
-    if rl:
-        counts.append(f'{len(rl)} redundant transpositional line' + ('' if len(rl) == 1 else 's'))
-    body: list[str] = [
-        '<details>',
-        f'<summary>Transposition warnings ({total})</summary>',
-        '',
-        f"{' and '.join(counts).capitalize()} found in your study PGN. {about('transposition-issues')}.",
-        '',
-    ]
-    if cw:
-        body += ['**Transposition comment warnings**', '', *_comment_warnings_table(cw[:top], refs)]
-    if rl:
-        body += ['**Redundant transpositional lines**', '', *_redundant_lines_table(rl[:top], refs)]
-    body += [f'[All transposition details and warnings](#{color}-transpositions-issues).', '', '</details>', '']
-    return body
-
-
 NO_EVALUATIONS = 'No engine evaluations yet: download the Lichess evaluation export and run `repertoire evals import`.'
 
 
@@ -1862,38 +1760,6 @@ def _sharp_unprepared_table(replies: Sequence[JsonObject], scope: JsonObject, re
     ]
 
 
-def summary_critical_engine_section(bundle: Bundle, refs: Chapters, top: int = 5) -> list[str]:
-    """Collapsible summary of the top missing engine-critical lines for the full repertoire."""
-    if not engine_resolved(bundle):
-        return []
-    engine = bundle.get('engine') or {}
-    overall_crit = scope_by_id(engine).get('overall', {}).get('critical') or {}
-    tests = overall_crit.get('unprepared_engine_tests', [])[:top]
-    sharp = overall_crit.get('sharp_unprepared_replies', [])[:top]
-    if not tests and not sharp:
-        return []
-    color = bundle['report']['color']
-    scope = (bundle.get('vulnerabilities') or {}).get('overall', {'id': 'overall'})
-    body: list[str] = []
-    if sharp:
-        body += _sharp_unprepared_table(sharp, scope, refs)
-    if tests:
-        body += _unprepared_tests_table(tests, scope, refs)
-    return [
-        '<details>',
-        '<summary>Critical lines to check (engine)</summary>',
-        '',
-        'Top engine-critical gaps in your full repertoire: sharp unprepared replies and unprepared opponent engine '
-        f'tests. {about("engine")}.',
-        '',
-        *body,
-        f'[Full engine view and audit](#{color}-engine).',
-        '',
-        '</details>',
-        '',
-    ]
-
-
 def stop_cell(stop: JsonObject, refs: Chapters) -> str:
     """A place where preparation ends, labeled like the reply rows: the parent board's route plus the reply."""
     parent, move = stop.get('parent_position'), stop.get('move')
@@ -2176,7 +2042,7 @@ def load_comparisons(bundles: Sequence[Bundle]) -> list[JsonObject]:
     return result
 
 
-def comparisons_section(bundles: Sequence[Bundle], level: str = '##') -> list[str]:
+def comparisons_section(bundles: Sequence[Bundle], level: str = '##', anchor: str = 'comparisons') -> list[str]:
     """One row per saved comparison: its verdict and what the improving choice would change."""
     from .comparison import headline, verdict
 
@@ -2200,7 +2066,7 @@ def comparisons_section(bundles: Sequence[Bundle], level: str = '##') -> list[st
     if not rows:
         return []
     return [
-        *section(f'{level} Comparisons', 'comparisons'),
+        *section(f'{level} Comparisons', anchor),
         'Candidate studies compared with your repertoire, alternative by alternative. Changes are to the '
         'whole color: adopting only the improving alternatives, or every alternative.',
         '',
@@ -2285,34 +2151,6 @@ def correlations_section(result: JsonObject | None, reason: str | None) -> list[
         '',
     ]
     return text
-
-
-MODERATE_CORRELATION = 0.3
-
-
-def preparation_gain_sentence(result: JsonObject | None, color: str) -> str | None:
-    """The summary's one-line reading of the preparation correlation, only when the data supports it.
-
-    Both reach-weighted correlations must be at least moderate, the slope positive, and the association must
-    survive dropping decisions with no remaining preparation, so the claim is not carried by the zero-depth cluster.
-    """
-    r = ((result or {}).get('results') or {}).get(color)
-    if not r:
-        return None
-    pearson = r.get('reach_weighted_pearson')
-    spearman = r.get('reach_weighted_spearman')
-    slope = r.get('slope_pp_per_move')
-    positive_depth = (r.get('sensitivity_without_zero_depth') or {}).get('reach_weighted_pearson')
-    if pearson is None or spearman is None or slope is None or positive_depth is None:
-        return None
-    if min(pearson, spearman) < MODERATE_CORRELATION or slope <= 0 or positive_depth <= 0:
-        return None
-    return (
-        f'Deeper preparation goes with larger gains over the database score (linear correlation {pearson:.2f}; '
-        f'about +{percentage(slope / 100)} per additional prepared own move). This is an association across '
-        'your decisions, not a forecast of what adding a move would gain '
-        '([Future preparation gain](#preparation-correlation)).'
-    )
 
 
 def rating_correlations_section(result: JsonObject | None, reason: str | None) -> list[str]:
@@ -2540,54 +2378,6 @@ def exits_section(
         '',
     ]
     return text
-
-
-class _Node(TypedDict):
-    row: JsonObject
-    tokens: list[str]
-    children: list['_Node']
-    parent: NotRequired['_Node | None']
-
-
-def position_tree(scope: JsonObject | None, refs: Chapters, limit: int = 12) -> list[str]:
-    """Most common prepared positions as a nested list; each node shows only the moves since its parent."""
-    scope = scope or {}
-    refs = refs.for_scope(scope.get('id'))
-    rows = [r for r in visible_positions(scope) if not unanswered_position(r, refs.color)][:limit]
-    nodes: list[_Node] = [dict(row=r, tokens=refs.route(r['position'], r['line']).split(), children=[]) for r in rows]
-    roots: list[_Node] = []
-    # Assign parents from shorter routes first, so a transposition with more reach still nests under its prefix.
-    for node in sorted(nodes, key=lambda n: len(n['tokens'])):
-        parent = max(
-            (
-                n
-                for n in nodes
-                if len(n['tokens']) < len(node['tokens']) and node['tokens'][: len(n['tokens'])] == n['tokens']
-            ),
-            key=lambda n: len(n['tokens']),
-            default=None,
-        )
-        node['parent'] = parent
-        (parent['children'] if parent else roots).append(node)
-    order = {id(n): i for i, n in enumerate(nodes)}
-    text: list[str] = []
-
-    def visit(node: _Node, depth: int) -> None:
-        row = node['row']
-        start = len(node['parent']['tokens']) if node['parent'] else 0
-        moves = line(' '.join(node['tokens'][start:]))
-        opening = refs.opening_source(row)
-        text.append(
-            '  ' * depth + f"- **[{moves}]({analysis_url(row['position'], ' '.join(node['tokens']), refs.color)})**: "
-            f"{percentage(row['reach'])} of games, score {bounded_score(row, 'repertoire_score')}"
-            + ('' if opening == 'unavailable' else f' · {opening}')
-        )
-        for child in sorted(node['children'], key=lambda n: order[id(n)]):
-            visit(child, depth + 1)
-
-    for root in sorted(roots, key=lambda n: order[id(n)]):
-        visit(root, 0)
-    return text + ['']
 
 
 def depth_section(scope: JsonObject | None, level: str = '###', anchor: str | None = None) -> list[str]:

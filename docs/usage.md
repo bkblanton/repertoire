@@ -289,7 +289,7 @@ uv run repertoire compare https://lichess.org/study/<candidate-study-id> --color
 }
 ```
 
-`build` then exports saved candidate studies along with your own, fetches their tables in the same pass, and reruns each comparison when your score or the candidate changes. A failing comparison is reported and skipped without blocking the main reports. The summary lists every saved comparison with its verdict and marks any made from an older score. `uv run repertoire compare` with no inputs reruns every saved comparison. A saved PGN from outside the repository is copied into `studies/candidates/`.
+`build` then exports saved candidate studies along with your own, fetches their tables in the same pass, and reruns each comparison when your score or the candidate changes. A failing comparison is reported and skipped without blocking the main reports. Both the summary and the full report list every saved comparison with its verdict and mark any made from an older score. `uv run repertoire compare` with no inputs reruns every saved comparison. A saved PGN from outside the repository is copied into `studies/candidates/`.
 
 ## Engine evaluations
 

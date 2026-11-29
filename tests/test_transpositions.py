@@ -298,8 +298,8 @@ def test_alternatives_show_order_sensitive_sources_and_summary_warnings(tmp_path
     summary = (tmp_path / 'summary.md').read_text(encoding='utf-8')
     assert 'via [1. e4 c5 2. Nc3 Nc6 3. g3 Nf6 4. Bg2 d6]' in full
     assert 'via [1. e4 c5 2. Nc3 d6 3. g3 Nc6 4. Bg2 Nf6]' in full
-    assert '<summary>Transposition warnings (1)</summary>' in summary
-    assert '[All transposition details and warnings](report.md#white-transpositions-issues)' in summary
+    assert '### White alternatives' in summary and '<details>' not in summary
+    assert 'Transposition warnings' not in summary
     assert 'own-move conflict' in full
     _check_links(tmp_path)
 

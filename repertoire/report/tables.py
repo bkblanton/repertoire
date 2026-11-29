@@ -232,47 +232,6 @@ def position_contribution_table(rows: Iterable[JsonObject], scope: JsonObject, r
     return table(headers, values)
 
 
-def summary_own_priorities(
-    rows: Iterable[JsonObject], refs: Chapters, strongest: bool = False, show_components: bool = True
-) -> list[str]:
-    field, label = ('local_gain_pp', 'Gain') if strongest else ('local_drop_pp', 'Drag')
-    return table(
-        [
-            'Line',
-            'Chapter source',
-            'Move reach',
-            'Repertoire score',
-            'Score spread',
-            label,
-            'Weighted ' + label.lower(),
-            'Opponent rating',
-        ],
-        [
-            [
-                refs.move_cell(r),
-                refs.sources(r),
-                reach_cell(r['branch_reach']),
-                percentage(r['move_score']),
-                spread_display(r.get('move_spread'), show_components),
-                delta_points(r['move_score'], r['reference_score'], drag=not strongest)
-                + (
-                    '<br>Move '
-                    + score_points(r['database_move_gain_pp'], signed=True)
-                    + ', prep '
-                    + score_points(r['continuation_gain_pp'], signed=True)
-                    if show_components and r.get('database_move_gain_pp') is not None
-                    else ''
-                )
-                + '<br>95%: '
-                + interval_cell(r.get('local_gain_interval_pp' if strongest else 'local_drop_interval_pp')),
-                weighted(r['branch_reach'] * r[field], signed=strongest),
-                opponent_rating(r.get('opponent_rating')),
-            ]
-            for r in rows
-        ],
-    )
-
-
 def opening_table(
     rows: Iterable[JsonObject], refs: Chapters, anchors: Mapping[str, str], chapters: bool = True
 ) -> list[str]:

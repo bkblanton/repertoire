@@ -6,11 +6,9 @@ from helpers import data, graph, position, sample
 
 from repertoire.preparation import Evaluator, chess_facts
 from repertoire.report.bundle import load
-from repertoire.report.derive import own_priorities
 from repertoire.report.format import games_per_encounter
 from repertoire.report.generate import generate
 from repertoire.report.links import Chapters
-from repertoire.report.tables import summary_own_priorities
 from repertoire.routes import depth_distribution, first_entry_examples
 
 
@@ -274,34 +272,11 @@ def test_entry_routes_section_groups_transpositions_and_collapses_below_threshol
     assert 'and 1 rarer move order (0.10%)' in details_part
 
 
-def test_own_summary_ranking_weights_reach_filters_sparse_and_shows_weighted_percentages():
-    def row(line, reach, gain, **extra):
-        return dict(
-            line=line,
-            branch_reach=reach,
-            local_gain_pp=gain,
-            local_drop_pp=gain,
-            parent_sample_count=100,
-            reference_score=0.5,
-            move_score=0.6,
-            **extra,
-        )
-
-    rows = [row('rare', 0.0001, 30), row('common', 0.1, 1), row('sparse', 1, 100, sparse=True)]
-    ranked = own_priorities(rows, strongest=True)
-    assert [r['line'] for r in ranked] == ['common', 'rare']
+def test_games_per_encounter_formatting():
     assert games_per_encounter(0.0001) == '10,000'
     assert games_per_encounter(0.5) == '2.0'
     assert games_per_encounter(0) == 'never'
     assert games_per_encounter(None) == 'unavailable'
-    refs = Chapters(dict(color='white', chapters=[]))
-    rendered = '\n'.join(summary_own_priorities(ranked, refs, strongest=True))
-    assert '| 10.0%<br>1 in 10 games |' in rendered
-    # Reach 10% times a 1-point gain is 0.1 percentage points of the overall score.
-    assert '| +10.0%<br>95%: unavailable | +0.10% |' in rendered and ' cp)' not in rendered
-    assert '| +0.0030% |' in rendered  # small weighted values keep two significant digits
-    assert '| Gain | Weighted gain |' in rendered
-    assert 'sparse' not in rendered
 
 
 def test_new_insights_are_automated_in_report_and_summary(complete):
@@ -319,11 +294,11 @@ def test_new_insights_are_automated_in_report_and_summary(complete):
     assert '| Entry position (move orders) | Share of entries | Opponent rating |' in chapters
     assert 'Every position where games first enter this chapter' in chapters
     assert 'Exact first-entry positions' not in chapters
-    assert 'Own moves to review' in summary
+    assert 'Own moves to review' not in summary
     assert re.search(r'<br>(1 in [\d,.]+ games|every game) \|', full + summary)
-    assert 'Median prepared depth' in summary
+    assert '(median ' in summary
     assert 'Depth and improvement' not in summary
-    assert 'white-prepared-depth' in full and 'report.md#white-prepared-depth' in summary
+    assert 'white-prepared-depth' in full
     assert all(
         r.get('chapter_attribution')
         for s in bundle['preparation']['scopes']

@@ -98,7 +98,13 @@ def test_alternatives_are_rendered_in_the_report_summary_and_chapter_pages(tmp_p
     assert '| **Total** | **100.0%** | **100.0%** |  | **-5.00%** |' in section
     assert full.index('### White chapters') < full.index('### White alternatives')
     summary = (tmp_path / 'summary.md').read_text(encoding='utf-8')
-    assert '<summary>Alternatives (1)</summary>' in summary
+    assert '<details>' not in summary
+    assert '### White alternatives' in summary
+    assert (
+        summary.index('### Where preparation ends')
+        < summary.index('### White alternatives')
+        < summary.index('### Chapters (2)')
+    )
     assert '[lines](report.md#white-alternatives-1-f1c4)' in summary
     assert '#### 2. Bc4 instead of' not in summary
     for page in ('W1', 'W2'):

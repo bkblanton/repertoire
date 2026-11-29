@@ -88,7 +88,7 @@ def generate(
     )
     pages = {
         full_path: rendered.pop('report.md'),
-        summary_path: summary_report(bundles, correlations, has_changes=has_changes) + '\n',
+        summary_path: summary_report(bundles, has_changes=has_changes) + '\n',
         **{folder / name: content for name, content in rendered.items()},
     }
     aliases = {'report': full_path, 'summary': summary_path, **{name[:-3]: folder / name for name in rendered}}

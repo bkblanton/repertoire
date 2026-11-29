@@ -6,22 +6,19 @@ from typing import Any
 from ..schema import JsonObject
 from .bundle import Bundle, scope_by_id
 from .definitions import methods
-from .derive import combined_overall, non_sparse_rows, own_priorities, unanswered_position, visible_positions
+from .derive import combined_overall, visible_positions
 from .format import (
     bounded_delta_per_depth,
     bounded_score,
     count,
-    delta_points,
     encounters,
     escape,
     gap_percentage,
     headline_delta,
-    interval_cell,
     number,
     opponent_rating,
     percentage,
     rating_difference,
-    reach_cell,
     score_bounds,
     span,
     spread_display,
@@ -49,25 +46,18 @@ from .sections import (
     engine_section,
     engine_sentence,
     entry_routes_section,
-    evidence_snapshot,
     exits_section,
     gap_section,
     openings_section,
     overview,
     overview_notes,
-    position_tree,
-    preparation_gain_sentence,
-    rare_moves_metric,
     rating_correlations_section,
     snapshot_notes,
     strengths_section,
-    summary_critical_engine_section,
-    summary_edge_section,
-    summary_transposition_warnings_section,
     transpositions_section,
     vulnerabilities_section,
 )
-from .tables import chapter_table, engine_cell, summary_own_priorities
+from .tables import chapter_table, engine_cell
 
 LINKS_NOTE = (
     'Line links open the position on the Lichess analysis board, where you choose your move; '
@@ -519,6 +509,7 @@ def full_report(
             )
         if b.get('openings') is not None:
             pages[f'openings/{color}.md'] = opening_details_page(b, refs, warnings)
+    text += comparisons_section(bundles)
     text += section('## Correlations', 'correlations')
     text += [
         'Two associations across the whole repertoire. Both main analyses are reach-weighted: each selected move or '
@@ -535,19 +526,19 @@ def full_report(
     return pages
 
 
-def summary_report(
-    bundles: Sequence[Bundle], correlations: JsonObject | None = None, *, has_changes: bool = False
-) -> str:
-    """Headline, then what to work on: where preparation ends and own moves to review; the rest collapses."""
+def summary_report(bundles: Sequence[Bundle], *, has_changes: bool = False) -> str:
+    """Headline scores, then for each color where preparation ends, any alternatives, and the chapter table."""
     snapshot = snapshot_notes(bundles)
     warnings = [row for row in snapshot if row.startswith('**')]
     metadata = [row for row in snapshot if row and not row.startswith('**')]
-    comparisons = comparisons_section(bundles)
+    comparisons = comparisons_section(bundles, anchor='summary-comparisons')
     links = ['[Full report](@report)']
     if has_changes:
         links.append('[Changes](@changes)')
+    if len(bundles) > 1:
+        links.extend(f"[{b['report']['color'].title()}](#summary-{b['report']['color']})" for b in bundles)
     if comparisons:
-        links.append('[Comparisons](#comparisons)')
+        links.append('[Comparisons](#summary-comparisons)')
     links.append('[Definitions](#methods)')
     text = [
         '# Repertoire summary',
@@ -572,14 +563,12 @@ def summary_report(
         color = r['color']
         refs = bundle_refs(b)
         char = scope_by_id(b.get('character')).get('overall', {})
-        moves = b.get('vulnerabilities', {}).get('overall', {})
         prep = scope_by_id(b.get('preparation')).get('overall', {}).get('depth_distribution', {})
         depth = r['overall'].get('prepared_depth', {}).get('expected_answers')
         median = prep.get('median_moves')
         chapters = len(r['chapters'])
         text += [
-            f'## {color.title()} repertoire',
-            '',
+            *section(f'## {color.title()} repertoire', f'summary-{color}'),
             f"Preparation answers **{number(depth, 1)} opponent moves** on average"
             + (f' (median {median})' if median is not None else '')
             + f" across {chapters} chapter{'' if chapters == 1 else 's'}. "
@@ -587,9 +576,6 @@ def summary_report(
             f"([recurring gaps](#{color}-equivalent-gap-reach)).",
             '',
         ]
-        gain = preparation_gain_sentence(correlations, color)
-        if gain:
-            text += [gain, '']
         engine = engine_sentence(b)
         if engine:
             text += [engine, '']
@@ -598,38 +584,9 @@ def summary_report(
             text += [trimmed, '']
         text += exits_section(char, refs, 5)
         text += [f'[More exit points](#{color}-exits) · [All positions and gaps](#{color}-common-positions)', '']
-        own_bad = own_priorities(moves.get('rankings', {}).get('own', []))
-        replies = [x for x in non_sparse_rows(moves.get('rankings', {}).get('opponent', [])) if not x['prepared']][:5]
-        if own_bad:
-            text += [
-                '### Own moves to review',
-                '',
-                'Your moves that score below the database score of the position they are played from, ranked by '
-                'move reach × drag. Drag is a comparison, not a promised gain; thinly sampled comparisons are left '
-                f'out. {about("drag")}.',
-                '',
-                *summary_own_priorities(own_bad[:5], refs, show_components=False),
-                f'[All vulnerabilities and prepared replies](#{color}-vulnerabilities).',
-                '',
-            ]
-        text += summary_edge_section(b.get('vulnerabilities', {}).get('overall'), refs, color)
-        text += summary_critical_engine_section(b, refs)
-        positions = [p for p in visible_positions(char) if not unanswered_position(p, color)]
-        if positions:
-            text += [
-                '<details>',
-                '<summary>Most common positions</summary>',
-                '',
-                'Prepared positions by reach, nested by move order; each line shows the moves since the position '
-                f'above it. Reach counts every move order, and nested positions overlap. {about("position-reach")}.',
-                '',
-                *position_tree(char, refs),
-                f'Showing {min(12, len(positions))} of {len(positions):,} prepared '
-                f'positions. [All positions and gaps](#{color}-common-positions).',
-                '',
-                '</details>',
-                '',
-            ]
+        competing = alternatives_section(r, refs, level='###', anchor=f'{color}-summary-alternatives', detailed=False)
+        if competing:
+            text += competing
         order_note = (
             f' Chapters are ordered by opening line and group reach rather than study order '
             f'({about("chapter-order", "Chapter order")}).'
@@ -637,142 +594,18 @@ def summary_report(
             else ''
         )
         text += [
-            '<details>',
-            f'<summary>Chapter comparisons ({chapters} chapter{"" if chapters == 1 else "s"})</summary>',
+            f'### Chapters ({chapters})',
             '',
             'Chapter reach counts games that reach a chapter by any move order; the other columns count only those '
             'games. Chapters can overlap through transpositions and some games reach no chapter, so they are not '
             f'additive. {about("entry")}.{order_note}',
             '',
             *chapter_table(r, refs, detailed=False),
-            '</details>',
-            '',
-        ]
-        competing = alternatives_section(r, refs, level='####', anchor=f'{color}-summary-alternatives', detailed=False)
-        if competing:
-            text += [
-                '<details>',
-                f'<summary>Alternatives ({len(r["alternatives"])})</summary>',
-                '',
-                *competing,
-                '</details>',
-                '',
-            ]
-        text += summary_transposition_warnings_section(b, refs)
-        if replies:
-            text += [
-                '<details>',
-                '<summary>Costly unprepared replies</summary>',
-                '',
-                'Opponent replies you have not prepared, ranked by weighted drag: how far the score falls '
-                f'from where it stood before the reply, times how often the reply comes up. {about("drag")}.',
-                '',
-                *table(
-                    [
-                        'Line',
-                        'Chapter source',
-                        'Move reach',
-                        'Score before → after',
-                        'Score spread before reply',
-                        'Drag',
-                        'Weighted drag',
-                        'Games',
-                        'Opponent rating',
-                        'Rating Δ vs parent',
-                    ],
-                    [
-                        [
-                            refs.move_cell(x),
-                            refs.sources(x),
-                            reach_cell(x['branch_reach']),
-                            percentage(x['reference_score']) + ' → ' + percentage(x['move_score']),
-                            spread_display(x.get('reference_spread'), False),
-                            delta_points(x['move_score'], x['reference_score'], drag=True)
-                            + '<br>95%: '
-                            + interval_cell(x.get('local_drop_interval_pp')),
-                            weighted(x['weighted_drag_pp']),
-                            count(x['sample_count']),
-                            opponent_rating(x.get('opponent_rating')),
-                            rating_difference(x.get('opponent_rating')),
-                        ]
-                        for x in replies
-                    ],
-                ),
-                f'[All vulnerabilities](#{color}-vulnerabilities).',
-                '',
-                '</details>',
-                '',
-            ]
-        metrics = [['Expected prepared depth', number(depth, 1) + ' opponent moves answered']]
-        if median is not None:
-            metrics.append(['Median prepared depth', f'{median} opponent moves answered'])
-        if 'reuse' in char:
-            reuse, pred = char['reuse'], char['predictability']
-            curve = next((x for x in reuse['curve'] if x['games'] == 100), None)
-            metrics.append(['Distinct own decisions', f"{reuse['reachable_distinct_decisions']:,}"])
-            if curve:
-                metrics.append(
-                    [
-                        'Distinct decisions met in 100 games',
-                        number(curve['expected_distinct_decisions'], 0),
-                    ]
-                )
-            metrics.append(['Effective opponent replies', number(pred['effective_replies'], 1)])
-        rare = rare_moves_metric(b.get('vulnerabilities', {}).get('overall'))
-        if rare:
-            metrics.append(rare)
-        metrics.append(['Equivalent gap reach', gap_percentage(char.get('gap_coverage'))])
-        metrics.append(['Branch score spread', spread_display(char.get('branch_score_spread'), False)])
-        detail_links = [f'[Prepared-depth distribution](#{color}-prepared-depth)']
-        if 'reuse' in char:
-            detail_links.append(
-                f'[Preparation reuse and reply variety](#{color}-preparation-replies-and-resulting-positions)'
-            )
-        if char.get('branch_score_spread'):
-            detail_links.append(f'[Branch spread and outcome volatility](#{color}-branch-score-spread)')
-        if rare:
-            detail_links.append(f'[Effort and value](#{color}-effort)')
-        text += [
-            '<details>',
-            '<summary>Preparation and variability</summary>',
-            '',
-            *table(['Measure', 'Value'], metrics),
-            ' · '.join(detail_links),
-            '',
-            '</details>',
-            '',
         ]
     text += comparisons
+    if metadata:
+        text += [item for description in metadata for item in (description, '')]
     text += [
-        '<details>',
-        '<summary>Evidence and definitions</summary>',
-        '',
-        *evidence_snapshot(bundles),
-        '**Data snapshot**',
-        '',
-        *[item for description in metadata for item in (description, '')],
-        '**Reading the tables**',
-        '',
-        f'- **Games leaving prep here:** the share of games whose preparation ends right after that position. '
-        f'Each game leaves once, so these rows add up. {about("exits", "Exit points")}.',
-        '- **Equivalent gap reach:** the reach of a single gap that would repeat as often as all first gaps '
-        f'together. Lower is better. {about("gap-reach", "Definition and chapter weighting")}.',
-        '- **Delta, gain and drag:** positive delta and gain are good; positive drag is a shortfall. '
-        '*Weighted* values multiply a difference by how often it comes up, giving its effect on the overall score.',
-        '- **1 in N games:** how often a position or move comes up, assuming independent games.',
-        '- Rows in other tables overlap and cannot be added. Opponent ratings describe the database games and '
-        'never adjust a score. The 95% ranges are approximate model intervals, not proof of a causal gain.',
-        '',
-    ]
-    if any(c.get('policy_overrides') for b in bundles for c in b['report']['chapters']):
-        text += [
-            '**Alternative** chapters prefer their own first moves; where chapters compete, overall plays '
-            'the highest-scoring move, and otherwise the earliest chapter and first PGN choice.',
-            '',
-        ]
-    text += [
-        '</details>',
-        '',
         'Chapter entries, every position, openings and evidence details are in the [full report](@report).',
         '',
     ]

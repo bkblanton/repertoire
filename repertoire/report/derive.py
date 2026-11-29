@@ -80,14 +80,6 @@ def non_sparse_rows(rows: Iterable[JsonObject]) -> list[JsonObject]:
     ]
 
 
-def own_priorities(rows: Iterable[JsonObject], strongest: bool = False) -> list[JsonObject]:
-    field = 'local_gain_pp' if strongest else 'local_drop_pp'
-    return sorted(
-        [r for r in non_sparse_rows(rows) if r.get(field) is not None and r[field] > 0 and r['branch_reach'] > 0],
-        key=lambda r: (-r['branch_reach'] * r[field], -r['branch_reach'], r['line']),
-    )
-
-
 def visible_positions(scope: JsonObject | None) -> list[JsonObject]:
     """Keep one board after a guaranteed own reply, plus unanswered boards."""
     rows = [

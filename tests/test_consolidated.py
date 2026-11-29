@@ -30,7 +30,6 @@ from repertoire.report.sections import (
     common_positions_for_scope,
     common_positions_section,
     exits_section,
-    position_tree,
     strengths_section,
     vulnerabilities_section,
 )
@@ -248,28 +247,7 @@ def test_stale_correlations_rejected_and_matching_estimates_shown(complete):
     assert 'Prepared depth and score improvement' not in full
     data = json.loads(correlations.read_text())
     bundle = load([path])[0]
-    white = data['results']['white']
-    supported = dict(
-        white,
-        reach_weighted_pearson=0.77,
-        reach_weighted_spearman=0.76,
-        slope_pp_per_move=1.33,
-        sensitivity_without_zero_depth=dict(white['sensitivity_without_zero_depth'], reach_weighted_pearson=0.7),
-    )
-    claim = 'Deeper preparation goes with larger gains'
-    summary = summary_report([bundle], {'results': {'white': supported}})
-    assert f'{claim} over the database score (linear correlation 0.77; about +1.3% per additional' in summary
-    assert '[Future preparation gain](#preparation-correlation)' in summary and 'rating-correlations' not in summary
-    assert summary.index(claim) < summary.index('### Where preparation ends')
-    for unsupported in (
-        dict(reach_weighted_pearson=0.2),
-        dict(reach_weighted_spearman=-0.4),
-        dict(slope_pp_per_move=0.0),
-        dict(sensitivity_without_zero_depth=dict(reach_weighted_pearson=None)),
-        dict(sensitivity_without_zero_depth=dict(reach_weighted_pearson=-0.1)),
-    ):
-        assert claim not in summary_report([bundle], {'results': {'white': dict(supported, **unsupported)}})
-    assert claim not in summary_report([bundle])
+    assert 'Deeper preparation goes with larger gains' not in summary_report([bundle])
     original = dict(data['provenance']['white'])
     for key in ('report_sha256', 'vulnerabilities_sha256', 'prior', 'sparse_threshold'):
         data['provenance']['white'][key] = 'wrong'
@@ -651,8 +629,7 @@ def test_reply_vulnerabilities_show_local_drag_weighted_drag_and_signed_cp_delta
     assert check_score_tables(full) == 0
     bundle['vulnerabilities']['overall'] = scope
     summary = summary_report([bundle])
-    # Summary rows label the parent board with its shared route, so identify the unprepared reply by its scores.
-    assert summary.count('57.5% → 52.5%') == 1 and '<summary>Costly unprepared replies</summary>' in summary
+    assert 'Costly unprepared replies' not in summary
     assert check_score_tables(summary) == 1  # only the headline delta
 
 
@@ -753,16 +730,16 @@ def test_sparse_rankings_filter_before_limits_and_keep_summary_consistent(comple
     bundle['vulnerabilities']['overall'] = scope
     bundle['character']['scopes'][0] = positions
     summary = summary_report([bundle])
-    review_blocks = dict(re.findall(r'<details>\n<summary>([^<]+)</summary>\n(.*?)</details>', summary, re.S))
-    review_blocks['Own moves to review'] = summary.split('### Own moves to review', 1)[1].split('<details>', 1)[0]
-    assert 'Strongest moves' not in review_blocks
-    for title in ('Own moves to review', 'Costly unprepared replies', 'Where your edge comes from'):
-        assert 'EXCLUDED_' not in review_blocks[title]
-    assert 'Supported own move' in review_blocks['Where your edge comes from']
-    assert '### Largest position contributions' not in summary
-    assert 'Supported own move' in review_blocks['Own moves to review']
-    assert 'Supported unprepared reply' in review_blocks['Costly unprepared replies']
-    assert 'Supported reached position' in review_blocks['Most common positions']
+    assert 'EXCLUDED_' not in summary
+    for removed in (
+        'Own moves to review',
+        'Costly unprepared replies',
+        'Where your edge comes from',
+        'Most common positions',
+        'Strongest moves',
+        '### Largest position contributions',
+    ):
+        assert removed not in summary
 
 
 @pytest.mark.parametrize('color', ['white', 'black'])
@@ -1056,8 +1033,7 @@ def test_common_positions_are_prominent_and_link_to_chapters(complete):
     assert ' · [W' in block or ' · [all ' in block
     assert sum(r.startswith('| [1.') for r in block.splitlines()) == 2
     summary = (path.parent / 'summary.md').read_text(encoding='utf-8')
-    tree = summary.split('<summary>Most common positions</summary>', 1)[1].split('</details>', 1)[0]
-    assert f'- **[1. e4]({url})**: 100.0% of games, score 40.0%' in tree
+    assert 'Most common positions' not in summary
     with pytest.raises(ValueError, match='positive table lengths'):
         generate([path], position_top=0)
     scope = bundles[0]['character']['scopes'][0]
@@ -1112,46 +1088,12 @@ def test_common_positions_collapse_guaranteed_replies_and_flag_unanswered_endpoi
     # Filter before the limit: the lower-frequency unprepared reply still appears.
     limited = '\n'.join(common_positions_section([bundle], 1))
     assert 'e4 e5 Nf3' in limited and 'e4 c5' in limited and 'e4 e6 d4' not in limited
-    tree = '\n'.join(position_tree(scope, Chapters(bundle['report']), 2))
-    assert '- **[e4 e5 Nf3](' in tree and '  - **[e4 e6 d4](' not in tree and 'e4 c5' not in tree
-    assert '- **[e4 e6 d4](' in tree  # not a prefix extension of e4 e5 Nf3, so a separate root
     scope['id'] = 'chapter'
     chapter = '\n'.join(common_positions_for_scope(scope, Chapters(bundle['report']), 1, level='#####'))
     assert '##### Most common positions' in chapter
     assert '###### Unprepared opponent replies' in chapter
     assert 'Position reach after chapter entry' in chapter and 'Position reach<br>' not in chapter
     assert 'e4 e5 Nf3' in chapter and 'e4 c5' in chapter and 'e4 e6 d4' not in chapter
-
-
-def test_position_tree_nests_by_route_and_shows_only_new_moves():
-    from helpers import position
-
-    def row(route, reach):
-        moves = ' '.join(token.split('.')[-1] for token in route.split())
-        return dict(
-            position=position(moves),
-            line=route,
-            kind='opponent_reply',
-            to_move='black',
-            reach=reach,
-            is_starting_position=False,
-            repertoire_score=0.55,
-            games=10,
-        )
-
-    scope = {
-        'id': 'overall',
-        'positions': [
-            row('1.e4', 1.0),
-            row('1.e4 1...e5 2.Nc3', 0.5),
-            row('1.e4 1...e5 2.Nc3 2...Nc6 3.g3', 0.2),
-            row('1.e4 1...c5 2.Nc3', 0.3),
-        ],
-    }
-    tree = position_tree(scope, Chapters({'color': 'white', 'chapters': []}))
-    labels = [re.match(r'( *)- \*\*\[([^\]]+)\]', item).groups() for item in tree if item]
-    assert labels == [('', '1. e4'), ('  ', '1... e5 2. Nc3'), ('    ', '2... Nc6 3. g3'), ('  ', '1... c5 2. Nc3')]
-    assert '50.0% of games, score 55.0%' in '\n'.join(tree)
 
 
 def test_exit_points_group_unprepared_replies_by_last_prepared_board():
@@ -1246,7 +1188,7 @@ def test_chapter_common_positions_use_conditional_reach_and_alternative_policy(t
     assert all(p.read_bytes() == data for p, data in before.items())
 
 
-def test_summary_leads_with_exits_and_own_moves_and_keeps_snapshot_notices_visible(complete):
+def test_summary_keeps_core_sections_expanded_and_snapshot_notices_visible(complete):
     path, report = complete
     Path(report['manifest']['input_path']).write_text('newer study')
     generate([path])
@@ -1264,45 +1206,33 @@ def test_summary_leads_with_exits_and_own_moves_and_keeps_snapshot_notices_visib
     assert (
         full.index('### White chapters') < full.index('### Where preparation ends') < full.index('### Vulnerabilities')
     )
-    assert '<summary>Chapter comparisons (3 chapters)</summary>' in summary
+    assert '<details>' not in summary
+    assert '### Chapters (3)' in summary
     assert '### Openings reached' not in summary
     assert '| Opening family / variation |' not in summary
     assert re.search(r'<br>\[French Defense[^]]*\]\([^)]*\) · ', summary)
     summary_headings = re.findall(r'^### (.+)$', summary.split('## White repertoire', 1)[1], flags=re.M)
-    assert summary_headings == [h for h in ('Where preparation ends', 'Own moves to review') if h in summary_headings]
-    assert 'Where preparation ends' in summary_headings
-    visible, depth = [], 0
-    for row in summary.splitlines():
-        if row == '<details>':
-            depth += 1
-            assert depth == 1
-        elif row == '</details>':
-            depth -= 1
-            assert depth >= 0
-        elif depth == 0:
-            visible.append(row)
-    assert depth == 0
-    visible = '\n'.join(visible)
-    assert 'snapshot notice' in visible
-    assert '| Preparation ends after | Games leaving prep here | Of games at this position |' in visible
-    assert 'Costly unprepared replies' not in visible and '| Position |' not in visible
-    assert re.findall(r'^### (.+)$', visible, flags=re.M) == summary_headings
-    assert 'Chapters |' not in visible and 'Outcome volatility' not in visible
-    assert 'database evidence retrieved' not in visible
-    assert '<summary>Most common positions</summary>' in summary
-    assert '<summary>Preparation and variability</summary>' in summary
-    assert (
-        summary.index('### Where preparation ends')
-        < summary.index('<summary>Most common positions')
-        < summary.index('<summary>Chapter comparisons')
-        < summary.index('<summary>Preparation and variability')
-    )
-    assert '### Largest position contributions' not in summary
-    assert '### Equivalent gap reach' not in summary
-    assert '**Gaps driving repeat encounters**' not in summary
-    assert '| Repeat-gap share |' not in summary
-    assert '<summary>Evidence and definitions</summary>' in summary
-    assert 'Depth and improvement' not in summary and 'cluster-bootstrap' not in summary
+    assert summary_headings == ['Where preparation ends', 'Chapters (3)']
+    assert summary.index('### Where preparation ends') < summary.index('### Chapters (3)')
+    assert '| Preparation ends after | Games leaving prep here | Of games at this position |' in summary
+    assert 'Chapters |' not in summary and 'Outcome volatility' not in summary
+    for removed in (
+        'Own moves to review',
+        'Where your edge comes from',
+        'Critical lines to check (engine)',
+        'Most common positions',
+        'Transposition warnings',
+        'Costly unprepared replies',
+        'Preparation and variability',
+        'Evidence and definitions',
+        '### Largest position contributions',
+        '### Equivalent gap reach',
+        '**Gaps driving repeat encounters**',
+        '| Repeat-gap share |',
+        'Depth and improvement',
+        'cluster-bootstrap',
+    ):
+        assert removed not in summary
     assert 'Strongest and weakest' not in full
     # One decimal place everywhere; values under one percent keep a second digit.
     for text in (summary, full):

@@ -314,7 +314,8 @@ def test_cli_fixture_end_to_end(tmp_path, monkeypatch):
     registry = json.loads((tmp_path / '.report-index.json').read_text())
     assert registry == {'white': 'report.json', 'black': 'black.json'}
     summary = (tmp_path / 'summary.md').read_text()
-    assert summary.count('<summary>Chapter comparisons (1 chapter)</summary>') == 2
+    assert summary.count('### Chapters (1)') == 2
+    assert '<details>' not in summary
     assert 'Posterior mean' not in summary and 'Empirical score' not in summary
     assert '| White | 80.0% | 70.0% | -10.0%' in summary
     assert '| Black | 20.0% | 30.0% | +10.0%' in summary

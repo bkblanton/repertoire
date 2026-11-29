@@ -186,7 +186,7 @@ def test_engine_audit_finds_tests_sharp_replies_cliffs_and_refutations(scored, e
     from repertoire.report.generate import generate
     from repertoire.report.links import bundle_refs
     from repertoire.report.pages import summary_report
-    from repertoire.report.sections import engine_section, summary_critical_engine_section
+    from repertoire.report.sections import engine_section
 
     path, cache, _ = scored
     companions(path, cache)
@@ -237,11 +237,8 @@ def test_engine_audit_finds_tests_sharp_replies_cliffs_and_refutations(scored, e
     assert '**Unprepared opponent engine tests**' in eng_md
     assert '**Sharp unprepared replies and traps**' in eng_md
     assert 'Refutation' in eng_md and 'Qd8 (unprepared)' in eng_md
-    sum_crit = '\n'.join(summary_critical_engine_section(bundle, refs))
-    assert 'Critical lines to check (engine)' in sum_crit
-    assert '[Full engine view and audit](#white-engine)' in sum_crit
     summary_text = summary_report([bundle])
-    assert 'Critical lines to check (engine)' in summary_text
+    assert 'Critical lines to check (engine)' not in summary_text
     # Ensure full report generation has no broken links or em dashes.
     generate([path])
     full_md = (path.parent / 'report.md').read_text(encoding='utf-8')
