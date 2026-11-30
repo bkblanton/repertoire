@@ -1675,9 +1675,10 @@ def _move_notations_section(notations: JsonObject, scope: JsonObject, refs: Chap
         '(`!`, `?!`, `?`, `??`), and '
         f'{notations["inaccurate_count"]:,} have an inaccurate notation, ordered by reach. '
         'Suggested glyphs use Lichess score thresholds (`?!` at 5 pp, `?` at 10 pp, `??` at 15 pp) and `!` when a '
-        'non-recapture best move beats the second choice by at least 5 pp; existing notations are only flagged as '
-        'inaccurate when they fall outside the union of those score thresholds and centipawn thresholds '
-        '(`?!` 50-99 cp, `?` 100-299 cp, `??` 300+ cp).',
+        'non-recapture best move (excluding captures of undefended non-pawn pieces) beats the second choice by at '
+        'least 10 pp; existing `!` notations remain valid down to 5 pp (excluding single-piece recaptures), and '
+        'existing negative notations are only flagged as inaccurate when they fall outside the union of those score '
+        'thresholds and centipawn thresholds (`?!` 50-99 cp, `?` 100-299 cp, `??` 300+ cp).',
         '',
         *table(headers, [row_cells(item) for item in items[:top]]),
     ]

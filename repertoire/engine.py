@@ -45,7 +45,8 @@ MIN_SHARPNESS_GAP_PP = 5.0
 MIN_TRAP_GAP_PP = 8.0
 MIN_TEST_THREAT_PP = 3.0
 MIN_OWN_LOSS_PP = 5.0
-MIN_GOOD_MOVE_GAP_PP = 5.0
+MIN_GOOD_MOVE_GAP_PP = 10.0
+MIN_GOOD_MOVE_AUDIT_GAP_PP = 5.0
 MOVE_EVAL_NAGS: dict[int, str] = {
     chess.pgn.NAG_GOOD_MOVE: '!',
     chess.pgn.NAG_DUBIOUS_MOVE: '?!',
@@ -165,21 +166,43 @@ def position_sharpness(
     )
 
 
+def is_recapture(parent_pos: Position, opponent_move_uci: str, move_uci: str) -> bool:
+    """Whether `move_uci` recaptures on the square the opponent just captured on."""
+    board = chess.Board(parent_pos + ' 0 1')
+    try:
+        opp = chess.Move.from_uci(opponent_move_uci)
+        move = chess.Move.from_uci(move_uci)
+    except ValueError:
+        return False
+    return board.is_capture(opp) and move.to_square == opp.to_square
+
+
+def is_undefended_piece_capture(position: Position, move_uci: str) -> bool:
+    """Whether `move_uci` captures an undefended non-pawn piece at `position`."""
+    board = chess.Board(position + ' 0 1')
+    try:
+        move = chess.Move.from_uci(move_uci)
+    except ValueError:
+        return False
+    if not board.is_capture(move):
+        return False
+    captured = board.piece_at(move.to_square)
+    return (
+        captured is not None
+        and captured.piece_type != chess.PAWN
+        and not board.is_attacked_by(not board.turn, move.to_square)
+    )
+
+
 def is_trivial_recapture(
     parent_pos: Position, opponent_move_uci: str, best_move_uci: str, second_move_uci: str | None
 ) -> bool:
     """Whether `best_move_uci` is an obvious single-piece recapture on the square the opponent just captured on."""
-    board = chess.Board(parent_pos + ' 0 1')
-    try:
-        opp = chess.Move.from_uci(opponent_move_uci)
-        best = chess.Move.from_uci(best_move_uci)
-    except ValueError:
-        return False
-    if not board.is_capture(opp) or best.to_square != opp.to_square:
+    if not is_recapture(parent_pos, opponent_move_uci, best_move_uci):
         return False
     if second_move_uci:
         try:
-            if chess.Move.from_uci(second_move_uci).to_square == opp.to_square:
+            if chess.Move.from_uci(second_move_uci).to_square == chess.Move.from_uci(opponent_move_uci).to_square:
                 return False
         except ValueError:
             pass
@@ -231,6 +254,7 @@ def move_evaluation_nag(
             evaluated=False,
             expected_nag=None,
             sharpness_verified=False,
+            good_move_valid=False,
             loss_pp=None,
             loss_cp=None,
             cp_judgement=None,
@@ -258,6 +282,9 @@ def move_evaluation_nag(
     triv = bool(
         sh and incoming and all(is_trivial_recapture(pk, pm, sh['best_move'], sh['second_move']) for pk, pm in incoming)
     )
+    recap = bool(sh and incoming and all(is_recapture(pk, pm, sh['best_move']) for pk, pm in incoming))
+    undef_cap = bool(sh and is_undefended_piece_capture(position, sh['best_move']))
+    good_move_valid = False
     if judged_as is not None:
         expected_nag: int | None = JUDGEMENT_TO_NAG[judged_as]
         sharpness_verified = True
@@ -265,9 +292,10 @@ def move_evaluation_nag(
         expected_nag = None
         sharpness_verified = True
     elif sh is not None:
+        good_move_valid = bool(sh['best_move'] == uci and sh['gap_pp'] >= MIN_GOOD_MOVE_AUDIT_GAP_PP and not triv)
         expected_nag = (
             chess.pgn.NAG_GOOD_MOVE
-            if sh['best_move'] == uci and sh['gap_pp'] >= MIN_GOOD_MOVE_GAP_PP and not triv
+            if sh['best_move'] == uci and sh['gap_pp'] >= MIN_GOOD_MOVE_GAP_PP and not recap and not undef_cap
             else None
         )
         sharpness_verified = True
@@ -282,6 +310,7 @@ def move_evaluation_nag(
         evaluated=True,
         expected_nag=expected_nag,
         sharpness_verified=sharpness_verified,
+        good_move_valid=good_move_valid,
         loss_pp=loss_pp,
         loss_cp=loss_cp,
         cp_judgement=cp_judged_as,
@@ -746,6 +775,7 @@ def _occurrence_matches(
     sharpness_verified: bool,
     cp_nag: int | None = None,
     loss_cp: int | float | None = None,
+    good_move_valid: bool = False,
 ) -> bool:
     """Whether recorded `nags` fall within the union of score-threshold and centipawn-threshold evaluations."""
     if expected_nag is not None:
@@ -765,7 +795,7 @@ def _occurrence_matches(
         return True
     if cp_nag is not None and nags == frozenset({cp_nag}):
         return True
-    return not sharpness_verified and nags == frozenset({chess.pgn.NAG_GOOD_MOVE})
+    return (good_move_valid or not sharpness_verified) and nags == frozenset({chess.pgn.NAG_GOOD_MOVE})
 
 
 def _scope_notations(
@@ -806,12 +836,20 @@ def _scope_notations(
         evaluated += 1
         expected_nag: int | None = verdict['expected_nag']
         sharpness_verified: bool = verdict['sharpness_verified']
+        good_move_valid: bool = verdict['good_move_valid']
         cp_nag: int | None = verdict['cp_nag']
         loss_cp: int | None = verdict['loss_cp']
         disagree = [
             (cid, n)
             for cid, n in occ
-            if not _occurrence_matches(n, expected_nag, sharpness_verified, cp_nag=cp_nag, loss_cp=loss_cp)
+            if not _occurrence_matches(
+                n,
+                expected_nag,
+                sharpness_verified,
+                cp_nag=cp_nag,
+                loss_cp=loss_cp,
+                good_move_valid=good_move_valid,
+            )
         ]
         if not disagree:
             confirmed += 1

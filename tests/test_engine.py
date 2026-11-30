@@ -15,7 +15,9 @@ from repertoire.engine import (
     cp_judgement,
     exits_summary,
     expected_score,
+    is_recapture,
     is_trivial_recapture,
+    is_undefended_piece_capture,
     judgement,
     move_evaluation_nag,
     normalize_pv_uci,
@@ -180,6 +182,16 @@ def test_castling_normalization_sharpness_and_recapture_helpers():
     assert not is_trivial_recapture(position('e4 e5 Nf3 Nc6 Bb5 a6 Bxc6'), 'b5c6', 'd7c6', 'b7c6')
     assert not is_trivial_recapture(position('e4 d5'), 'e4d5', 'g8f6', 'd8d5')
 
+    # Broad recapture check catches multi-way recaptures too, while preserving intermezzos.
+    assert is_recapture(position('e4 d5'), 'e4d5', 'd8d5')
+    assert is_recapture(position('e4 e5 Nf3 Nc6 Bb5 a6'), 'b5c6', 'd7c6')
+    assert not is_recapture(position('e4 d5'), 'e4d5', 'g8f6')
+
+    # Undefended non-pawn piece capture check excludes undefended pawns.
+    assert is_undefended_piece_capture(position('e4 c5 Bc4 e6 Nc3 Nf6 e5 d5 exf6'), 'd5c4')
+    assert not is_undefended_piece_capture(position('e4 d5'), 'e4d5')  # pawn
+    assert not is_undefended_piece_capture(position('e4 e5 Nf3 Nc6 Bb5 a6'), 'b5c6')  # defended knight
+
 
 def test_engine_audit_finds_tests_sharp_replies_cliffs_and_refutations(scored, evaluation_store):  # noqa: F811
     from repertoire.report.bundle import load
@@ -277,7 +289,7 @@ def test_strict_sharpness_and_move_evaluation_nag():
     )
     assert blunder['expected_nag'] == chess.pgn.NAG_BLUNDER
 
-    # Single-piece recapture is never marked !.
+    # Single-piece recapture is never marked ! and existing ! is flagged inaccurate.
     recap_pos = position('e4 d5 exd5')
     recap_evals = {
         recap_pos: Evaluation(
@@ -291,7 +303,85 @@ def test_strict_sharpness_and_move_evaluation_nag():
     }
     recap = move_evaluation_nag(recap_pos, 'd8d5', recap_evals, incoming_moves=[(position('e4 d5'), 'e4d5')])
     assert recap['evaluated'] and recap['expected_nag'] is None and recap['sharpness_verified']
-    assert recap['trivial_recapture']
+    assert recap['trivial_recapture'] and not recap['good_move_valid']
+
+    # Multi-way recapture is not auto-suggested as !, but an existing ! (>= 5pp) stays valid.
+    multi_recap_pos = position('e4 e5 Nf3 Nc6 Bb5 a6 Bxc6')
+    multi_recap_evals = {
+        multi_recap_pos: Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': 0, 'line': 'd7c6'}, {'cp': 140, 'line': 'b7c6'}],
+            source='export',
+            retrieved_at='now',
+        ),
+        position('e4 e5 Nf3 Nc6 Bb5 a6 Bxc6 dxc6'): evaluation(cp=0, line='d2d4'),
+    }
+    multi_recap = move_evaluation_nag(
+        multi_recap_pos,
+        'd7c6',
+        multi_recap_evals,
+        incoming_moves=[(position('e4 e5 Nf3 Nc6 Bb5 a6'), 'b5c6')],
+    )
+    assert multi_recap['evaluated'] and multi_recap['expected_nag'] is None
+    assert not multi_recap['trivial_recapture'] and multi_recap['good_move_valid']
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_GOOD_MOVE}),
+        multi_recap['expected_nag'],
+        multi_recap['sharpness_verified'],
+        good_move_valid=multi_recap['good_move_valid'],
+    )
+
+    # Undefended non-pawn piece capture is not auto-suggested as !, but an existing ! stays valid.
+    undef_pos = position('e4 c5 Bc4 e6 Nc3 Nf6 e5 d5 exf6')
+    undef_evals = {
+        undef_pos: Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': -60, 'line': 'd5c4'}, {'cp': 200, 'line': 'g7f6'}],
+            source='export',
+            retrieved_at='now',
+        ),
+        position('e4 c5 Bc4 e6 Nc3 Nf6 e5 d5 exf6 dxc4'): evaluation(cp=-60, line='f6g7'),
+    }
+    undef = move_evaluation_nag(undef_pos, 'd5c4', undef_evals)
+    assert undef['evaluated'] and undef['expected_nag'] is None and undef['good_move_valid']
+
+    # 5-10pp gap: not auto-suggested as !, but an existing ! is still accepted.
+    mid_evals = {
+        pos: Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': -40, 'line': 'b8c6'}, {'cp': 40, 'line': 'g8f6'}],
+            source='export',
+            retrieved_at='now',
+        ),
+        position('e4 e5 Nf3 Nc6'): evaluation(cp=-40, line='d2d4'),
+    }
+    mid = move_evaluation_nag(pos, 'b8c6', mid_evals)
+    assert 5.0 <= mid['gap_pp'] < 10.0
+    assert mid['expected_nag'] is None and mid['good_move_valid']
+    assert _occurrence_matches(frozenset(), mid['expected_nag'], mid['sharpness_verified'], good_move_valid=True)
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_GOOD_MOVE}), mid['expected_nag'], mid['sharpness_verified'], good_move_valid=True
+    )
+
+    # < 5pp gap: existing ! is flagged inaccurate.
+    small_evals = {
+        pos: Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': -20, 'line': 'b8c6'}, {'cp': 20, 'line': 'g8f6'}],
+            source='export',
+            retrieved_at='now',
+        ),
+        position('e4 e5 Nf3 Nc6'): evaluation(cp=-20, line='d2d4'),
+    }
+    small = move_evaluation_nag(pos, 'b8c6', small_evals)
+    assert small['gap_pp'] < 5.0 and small['expected_nag'] is None and not small['good_move_valid']
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_GOOD_MOVE}), small['expected_nag'], small['sharpness_verified'], good_move_valid=False
+    )
 
     # Unverified ! (single-PV matching pv0) stays unverified; wrong ! (pv0 != move) is refuted.
     single_pv = {
@@ -353,13 +443,13 @@ def test_engine_notations_audit_orders_by_reach_and_renders(tmp_path, monkeypatc
     companions(path, cache)
 
     with Store(evaluation_store) as store:
-        # 1.e4: missing ! (multi-PV gap > 5pp); 1...e5 has $6/$2 inaccurately with 0pp loss.
+        # 1.e4: missing ! (multi-PV gap >= 10pp); 1...e5 has $6/$2 inaccurately with 0pp loss.
         store.put(
             position(''),
             Evaluation(
                 depth=30,
                 knodes=10,
-                pvs=[{'cp': 60, 'line': 'e2e4'}, {'cp': -20, 'line': 'd2d4'}],
+                pvs=[{'cp': 60, 'line': 'e2e4'}, {'cp': -60, 'line': 'd2d4'}],
                 source='export',
                 retrieved_at='now',
             ),

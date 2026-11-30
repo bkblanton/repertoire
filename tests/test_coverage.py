@@ -393,13 +393,13 @@ def test_trimmed_pgn_notations_applies_managed_nags_and_preserves_other_nags(tmp
             cache_row(cache, k, data(50, 0, 50))
 
     with Store(evaluation_store) as store:
-        # 1.e4 gets ! while preserving $14 (multi-PV gap > 5pp).
+        # 1.e4 gets ! while preserving $14 (multi-PV gap >= 10pp).
         store.put(
             position(''),
             {
                 'depth': 30,
                 'knodes': 10,
-                'pvs': [{'cp': 70, 'line': 'e2e4'}, {'cp': -30, 'line': 'd2d4'}],
+                'pvs': [{'cp': 70, 'line': 'e2e4'}, {'cp': -50, 'line': 'd2d4'}],
                 'source': 'export',
                 'retrieved_at': 'now',
             },
@@ -519,3 +519,45 @@ def test_trimmed_pgn_notations_applies_managed_nags_and_preserves_other_nags(tmp
     bundle = load([path], strict=False)[0]
     cov_md = '\n'.join(coverage_section(bundle, bundle_refs(bundle), 10))
     assert 'Engine move evaluation notations (!, ?!, ?, ??) were applied to the trimmed PGN' in cov_md
+
+
+def test_apply_move_notations_preserves_existing_good_move_between_5_and_10_pp():
+    from repertoire.coverage import apply_move_notations
+    from repertoire.evals import Evaluation
+
+    g_annotated = chess.pgn.read_game(io.StringIO('1. e4 $1 e5 *\n'))
+    g_plain = chess.pgn.read_game(io.StringIO('1. e4 e5 *\n'))
+    assert g_annotated is not None and g_plain is not None
+
+    evals = {
+        # Gap ~7.3 pp (between 5 and 10 pp): keep existing !, do not auto-add !.
+        position(''): Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': 40, 'line': 'e2e4'}, {'cp': -40, 'line': 'd2d4'}],
+            source='export',
+            retrieved_at='now',
+        ),
+        position('e4'): Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': 40, 'line': 'e7e5'}],
+            source='export',
+            retrieved_at='now',
+        ),
+        position('e4 e5'): Evaluation(
+            depth=30,
+            knodes=10,
+            pvs=[{'cp': 40, 'line': 'g1f3'}],
+            source='export',
+            retrieved_at='now',
+        ),
+    }
+
+    stats_annotated = apply_move_notations([g_annotated], evals)
+    assert stats_annotated['unchanged'] == 2 and stats_annotated['nodes_changed'] == 0
+    assert chess.pgn.NAG_GOOD_MOVE in g_annotated.variations[0].nags
+
+    stats_plain = apply_move_notations([g_plain], evals)
+    assert stats_plain['unchanged'] == 2 and stats_plain['nodes_changed'] == 0
+    assert chess.pgn.NAG_GOOD_MOVE not in g_plain.variations[0].nags

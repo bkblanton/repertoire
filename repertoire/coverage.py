@@ -946,10 +946,10 @@ def apply_move_notations(games: Sequence[chess.pgn.Game], evaluations: Mapping[P
                     expected_nag: int | None = verdict['expected_nag']
                     if expected_nag is not None:
                         new_eval = {expected_nag}
-                    elif verdict['sharpness_verified']:
-                        new_eval = set()
-                    else:
+                    elif verdict['good_move_valid'] or not verdict['sharpness_verified']:
                         new_eval = old_eval & {chess.pgn.NAG_GOOD_MOVE}
+                    else:
+                        new_eval = set()
                     if new_eval != old_eval:
                         child.nags = other | new_eval
                         nodes_changed += 1
