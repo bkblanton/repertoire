@@ -11,7 +11,7 @@ reply can be better for the opponent. These floors are kept apart from evaluated
 """
 
 import math
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +23,9 @@ from .attribution import Attribution
 from .board_cache import canonical, children, move_text, san, turn
 from .context import DEFAULT_CACHE, AnalysisContext, stage_main
 from .evals import Evaluation, Store
+from .explorer import counts
 from .graph import Graph, Transitions, chapter_ids, read_games, resolve
-from .model import Evidence
+from .model import Evidence, arrival_counts, position_counts
 from .ratings import reply_rating, response_rating
 from .schema import JsonObject, Position
 from .status import Status
@@ -47,8 +48,10 @@ MIN_TEST_THREAT_PP = 3.0
 MIN_OWN_LOSS_PP = 5.0
 MIN_GOOD_MOVE_GAP_PP = 10.0
 MIN_GOOD_MOVE_AUDIT_GAP_PP = 5.0
+MIN_INTERESTING_DB_GAIN_PP = 5.0
 MOVE_EVAL_NAGS: dict[int, str] = {
     chess.pgn.NAG_GOOD_MOVE: '!',
+    chess.pgn.NAG_SPECULATIVE_MOVE: '!?',
     chess.pgn.NAG_DUBIOUS_MOVE: '?!',
     chess.pgn.NAG_MISTAKE: '?',
     chess.pgn.NAG_BLUNDER: '??',
@@ -234,14 +237,64 @@ def _pv_cp(evaluation: Evaluation | None, color: bool) -> int | None:
     return int(cp) if color else -int(cp)
 
 
+def _score_mean_and_var(sample: Sequence[int], color: bool) -> tuple[float, float] | None:
+    """Expected score and sampling variance of the mean for `[white, draws, black]` from `color`'s side."""
+    n = sum(sample)
+    if n <= 0:
+        return None
+    wins = sample[0] if color else sample[2]
+    draws = sample[1]
+    mean = (wins + 0.5 * draws) / n
+    second_moment = (wins + 0.25 * draws) / n
+    return mean, max(0.0, second_moment - mean * mean) / n
+
+
+def database_move_gain(
+    position: Position,
+    uci: str,
+    evidence: Evidence,
+    arrivals: dict[Position, list[int]],
+    repertoire_color: bool,
+    sparse_threshold: int,
+) -> tuple[float, float] | None:
+    """Pure database expected-score gain `(gain_pp, lcb95_pp)` for `(position, uci)` from the mover's side.
+
+    Returns None when either the parent position or the move has fewer than `sparse_threshold` games.
+    """
+    mover = turn(position)
+    if mover == repertoire_color:
+        before_counts = position_counts(arrivals, evidence, position)
+        after_pos = children(position).get(uci)
+        after_counts = counts(evidence[after_pos]) if after_pos and after_pos in evidence else None
+    else:
+        table = evidence.get(position)
+        if not table:
+            return None
+        before_counts = counts(table)
+        row = next((m for m in table.get('moves', []) if m['uci'] == uci), None)
+        after_counts = counts(row) if row is not None else None
+    if not before_counts or not after_counts:
+        return None
+    if sum(before_counts) < sparse_threshold or sum(after_counts) < sparse_threshold:
+        return None
+    before_stats = _score_mean_and_var(before_counts, mover)
+    after_stats = _score_mean_and_var(after_counts, mover)
+    if before_stats is None or after_stats is None:
+        return None
+    diff = after_stats[0] - before_stats[0]
+    se = math.sqrt(after_stats[1] + before_stats[1])
+    return 100 * diff, 100 * (diff - 1.96 * se)
+
+
 def move_evaluation_nag(
     position: Position,
     uci: str,
     evaluations: Mapping[Position, Evaluation],
     *,
     incoming_moves: Iterable[tuple[Position, str]] = (),
+    db_gain: tuple[float, float] | None = None,
 ) -> JsonObject:
-    """Engine verdict and managed move-evaluation NAG (`!`, `?!`, `?`, `??`) for `(position, uci)`."""
+    """Engine verdict and managed move-evaluation NAG (`!`, `!?`, `?!`, `?`, `??`) for `(position, uci)`."""
     mover = turn(position)
     legal = children(position)
     child = legal.get(uci)
@@ -259,6 +312,8 @@ def move_evaluation_nag(
             loss_cp=None,
             cp_judgement=None,
             cp_nag=None,
+            db_gain_pp=None,
+            db_gain_lcb_pp=None,
             gap_pp=None,
             best_move=None,
             best_move_san=None,
@@ -284,9 +339,20 @@ def move_evaluation_nag(
     )
     recap = bool(sh and incoming and all(is_recapture(pk, pm, sh['best_move']) for pk, pm in incoming))
     undef_cap = bool(sh and is_undefended_piece_capture(position, sh['best_move']))
+    db_gain_pp = None if db_gain is None else db_gain[0]
+    db_gain_lcb_pp = None if db_gain is None else db_gain[1]
+    interesting_eligible = bool(
+        judged_as == 'inaccuracy'
+        and db_gain_pp is not None
+        and db_gain_lcb_pp is not None
+        and db_gain_pp >= MIN_INTERESTING_DB_GAIN_PP
+        and db_gain_lcb_pp > 0.0
+    )
     good_move_valid = False
     if judged_as is not None:
-        expected_nag: int | None = JUDGEMENT_TO_NAG[judged_as]
+        expected_nag: int | None = (
+            chess.pgn.NAG_SPECULATIVE_MOVE if interesting_eligible else JUDGEMENT_TO_NAG[judged_as]
+        )
         sharpness_verified = True
     elif len(legal) < 2:
         expected_nag = None
@@ -315,6 +381,8 @@ def move_evaluation_nag(
         loss_cp=loss_cp,
         cp_judgement=cp_judged_as,
         cp_nag=cp_nag,
+        db_gain_pp=db_gain_pp,
+        db_gain_lcb_pp=db_gain_lcb_pp,
         gap_pp=sh['gap_pp'] if sh else None,
         best_move=best_move,
         best_move_san=best_move_san,
@@ -762,6 +830,7 @@ def _format_nag_set(nags: frozenset[int]) -> str:
         return 'none'
     order = (
         chess.pgn.NAG_GOOD_MOVE,
+        chess.pgn.NAG_SPECULATIVE_MOVE,
         chess.pgn.NAG_DUBIOUS_MOVE,
         chess.pgn.NAG_MISTAKE,
         chess.pgn.NAG_BLUNDER,
@@ -777,10 +846,15 @@ def _occurrence_matches(
     loss_cp: int | float | None = None,
     good_move_valid: bool = False,
 ) -> bool:
-    """Whether recorded `nags` fall within the union of score-threshold and centipawn-threshold evaluations."""
+    """Whether recorded `nags` fall within the valid move-evaluation range."""
+    # Existing !? annotations are only flagged when the move is an engine mistake or blunder.
+    if nags == frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}):
+        return expected_nag not in (chess.pgn.NAG_MISTAKE, chess.pgn.NAG_BLUNDER)
     if expected_nag is not None:
         if nags == frozenset({expected_nag}):
             return True
+        if expected_nag == chess.pgn.NAG_SPECULATIVE_MOVE:
+            return False
         if loss_cp is not None:
             if cp_nag is not None and nags == frozenset({cp_nag}):
                 return True
@@ -806,8 +880,12 @@ def _scope_notations(
     ch_in: Mapping[tuple[str, Position, str], list[tuple[Position, str]]],
     all_nags: Mapping[tuple[Position, str], list[tuple[str, frozenset[int]]]],
     all_in: Mapping[tuple[Position, str], list[tuple[Position, str]]],
+    evidence: Evidence,
+    arrivals: dict[Position, list[int]],
+    color: bool,
+    sparse_threshold: int,
 ) -> JsonObject:
-    """Missing and inaccurate move-evaluation notations (!, ?!, ?, ??) in one scope, ordered by reach."""
+    """Missing and inaccurate move-evaluation notations (!, !?, ?!, ?, ??) in one scope, ordered by reach."""
     by_edge: dict[tuple[Position, str], JsonObject] = {}
     for row in vuln_scope.get('all_signed_rows', []):
         if row['kind'] != 'own' and not row.get('prepared'):
@@ -830,7 +908,8 @@ def _scope_notations(
             incoming = ch_in.get((scope_id, pos, uci), ())
         if not occ:
             continue
-        verdict = move_evaluation_nag(pos, uci, evaluations, incoming_moves=incoming)
+        gain = database_move_gain(pos, uci, evidence, arrivals, color, sparse_threshold)
+        verdict = move_evaluation_nag(pos, uci, evaluations, incoming_moves=incoming, db_gain=gain)
         if not verdict['evaluated']:
             continue
         evaluated += 1
@@ -884,6 +963,8 @@ def _scope_notations(
                 loss_pp=verdict['loss_pp'],
                 loss_cp=verdict['loss_cp'],
                 cp_judgement=verdict['cp_judgement'],
+                db_gain_pp=verdict['db_gain_pp'],
+                db_gain_lcb_pp=verdict['db_gain_lcb_pp'],
                 gap_pp=verdict['gap_pp'],
                 best_move_san=verdict['best_move_san'],
                 second_move_san=verdict['second_move_san'],
@@ -1022,6 +1103,8 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
 
     vuln_scopes = {'overall': vulnerabilities['overall'], **{c['id']: c for c in vulnerabilities.get('chapters', [])}}
     attribution = Attribution(analysis.graph)
+    arrivals = arrival_counts(analysis.graph, color, evidence)
+    sparse_threshold = analysis.sparse_threshold
     exclusions = analysis.manifest['configuration'].get('exclude', [])
     ch_nags, ch_in, all_nags, all_in = _recorded_move_nags(analysis.source, exclusions)
     result['scopes'] = [
@@ -1048,6 +1131,10 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
                 ch_in,
                 all_nags,
                 all_in,
+                evidence,
+                arrivals,
+                color,
+                sparse_threshold,
             ),
         )
         for scope in preparation['scopes']

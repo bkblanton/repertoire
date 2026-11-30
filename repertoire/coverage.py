@@ -39,6 +39,7 @@ from .chapter_order import (
 from .context import DEFAULT_CACHE, AnalysisContext, write_companion
 from .engine import (
     MOVE_EVAL_NAGS,
+    database_move_gain,
     expected_score,
     is_trivial_recapture,
     move_evaluation_nag,
@@ -61,7 +62,7 @@ from .evaluate import (
 )
 from .graph import Graph, Transitions, chapter_ids, parse_games, read_games, resolve, topology
 from .layout import report_directory
-from .model import Model, Sampled, empirical, prepare
+from .model import Model, Sampled, arrival_counts, empirical, prepare
 from .schema import JsonObject, Position
 from .score import (
     CONFIG,
@@ -655,6 +656,9 @@ class Writer:
 
     def __init__(self, coverage: Coverage, level: Level) -> None:
         self.color = coverage.color
+        self.graph = coverage.graph
+        self.evidence = coverage.evidence
+        self.sparse = coverage.sparse
         repertoire = level.repertoire
         self.kept = {position_of(k) for k in repertoire.order}
         self.moves: dict[Position, set[str]] = {}
@@ -802,7 +806,15 @@ class Writer:
         if notations:
             store_path = Path(evals_store.STORE if store is None else store)
             evals = _load_pgn_notation_evals(written, store_path)
-            pgn_meta['notations'] = apply_move_notations(written, evals)
+            arrivals = arrival_counts(self.graph, self.color, self.evidence)
+            db_gains: dict[tuple[Position, str], tuple[float, float]] = {}
+            for game in written:
+                for pos, uci in recorded_moves(game):
+                    if (pos, uci) not in db_gains:
+                        gain = database_move_gain(pos, uci, self.evidence, arrivals, self.color, self.sparse)
+                        if gain is not None:
+                            db_gains[(pos, uci)] = gain
+            pgn_meta['notations'] = apply_move_notations(written, evals, db_gains=db_gains)
         else:
             pgn_meta['notations'] = dict(
                 enabled=False,
@@ -898,8 +910,13 @@ def _load_pgn_notation_evals(games: Sequence[chess.pgn.Game], store_path: Path) 
     return loaded
 
 
-def apply_move_notations(games: Sequence[chess.pgn.Game], evaluations: Mapping[Position, Evaluation]) -> JsonObject:
-    """Apply engine move-evaluation NAGs (!, ?!, ?, ??) across `games`, preserving all other NAGs."""
+def apply_move_notations(
+    games: Sequence[chess.pgn.Game],
+    evaluations: Mapping[Position, Evaluation],
+    *,
+    db_gains: Mapping[tuple[Position, str], tuple[float, float]] | None = None,
+) -> JsonObject:
+    """Apply move-evaluation NAGs (!, !?, ?!, ?, ??) across `games`, preserving all other NAGs."""
     if not evaluations:
         return dict(
             enabled=True,
@@ -939,12 +956,23 @@ def apply_move_notations(games: Sequence[chess.pgn.Game], evaluations: Mapping[P
             for child in node.variations:
                 uci = child.move.uci()
                 key = (pos, uci)
-                verdict = move_evaluation_nag(pos, uci, evaluations, incoming_moves=incoming_map.get(key, ()))
+                verdict = move_evaluation_nag(
+                    pos,
+                    uci,
+                    evaluations,
+                    incoming_moves=incoming_map.get(key, ()),
+                    db_gain=db_gains.get(key) if db_gains else None,
+                )
                 if verdict['evaluated']:
                     old_eval = set(child.nags) & managed
                     other = set(child.nags) - managed
                     expected_nag: int | None = verdict['expected_nag']
-                    if expected_nag is not None:
+                    if old_eval == {chess.pgn.NAG_SPECULATIVE_MOVE} and expected_nag not in (
+                        chess.pgn.NAG_MISTAKE,
+                        chess.pgn.NAG_BLUNDER,
+                    ):
+                        new_eval = {chess.pgn.NAG_SPECULATIVE_MOVE}
+                    elif expected_nag is not None:
                         new_eval = {expected_nag}
                     elif verdict['good_move_valid'] or not verdict['sharpness_verified']:
                         new_eval = old_eval & {chess.pgn.NAG_GOOD_MOVE}

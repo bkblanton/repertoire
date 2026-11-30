@@ -931,7 +931,7 @@ def coverage_section(
     if notations.get('enabled'):
         if notations.get('applied'):
             notes.append(
-                'Engine move evaluation notations (!, ?!, ?, ??) were applied to the trimmed PGN '
+                'Engine move evaluation notations (!, !?, ?!, ?, ??) were applied to the trimmed PGN '
                 f'({notations["added"]:,} added, {notations["updated"]:,} updated, {notations["removed"]:,} removed).'
             )
         else:
@@ -1605,6 +1605,20 @@ def _notation_basis(item: JsonObject) -> str:
     gap = item.get('gap_pp')
     best = item.get('best_move_san')
     second = item.get('second_move_san')
+    if expected == '!?':
+        db_gain = item.get('db_gain_pp')
+        if loss is not None and loss_cp is not None:
+            cp_part = f'-{loss_cp} cp' if loss_cp >= 0 else f'+{abs(loss_cp)} cp'
+            parts = [f'inaccuracy (-{loss:.1f} pp, {cp_part})']
+        elif loss is not None:
+            parts = [f'inaccuracy (-{loss:.1f} pp)']
+        else:
+            parts = ['inaccuracy']
+        if db_gain is not None:
+            parts.append(f'DB +{db_gain:.1f} pp')
+        if best:
+            parts.append(f'best {escape(best)}')
+        return '; '.join(parts)
     if expected in ('?!', '?', '??'):
         j = item.get('judgement') or 'drop'
         if loss is not None and loss_cp is not None:
@@ -1672,13 +1686,16 @@ def _move_notations_section(notations: JsonObject, scope: JsonObject, refs: Chap
         '',
         f'Evaluated {notations["evaluated"]:,} prepared and opponent moves with before/after Stockfish evaluations: '
         f'{notations["confirmed"]:,} match, {notations["missing_count"]:,} are missing a notation '
-        '(`!`, `?!`, `?`, `??`), and '
+        '(`!`, `!?`, `?!`, `?`, `??`), and '
         f'{notations["inaccurate_count"]:,} have an inaccurate notation, ordered by reach. '
-        'Suggested glyphs use Lichess score thresholds (`?!` at 5 pp, `?` at 10 pp, `??` at 15 pp) and `!` when a '
-        'non-recapture best move (excluding captures of undefended non-pawn pieces) beats the second choice by at '
-        'least 10 pp; existing `!` notations remain valid down to 5 pp (excluding single-piece recaptures), and '
-        'existing negative notations are only flagged as inaccurate when they fall outside the union of those score '
-        'thresholds and centipawn thresholds (`?!` 50-99 cp, `?` 100-299 cp, `??` 300+ cp).',
+        'Suggested glyphs use Lichess score thresholds (`?!` at 5 pp, `?` at 10 pp, `??` at 15 pp), `!?` when a '
+        '5-10 pp engine inaccuracy raises the mover\'s pure database expected score by at least 5 pp (non-sparse, '
+        '95% lower bound > 0), and `!` when a non-recapture best move (excluding captures of undefended non-pawn '
+        'pieces) beats the second choice by at least 10 pp; existing `!` notations remain valid down to 5 pp '
+        '(excluding single-piece recaptures), existing `!?` notations are only flagged on mistakes or blunders, '
+        'and existing negative notations are only flagged as inaccurate when they fall outside the union of those '
+        'score thresholds and centipawn thresholds (`?!` 50-99 cp, `?` 100-299 cp, `??` 300+ cp) unless upgraded to '
+        '`!?`.',
         '',
         *table(headers, [row_cells(item) for item in items[:top]]),
     ]

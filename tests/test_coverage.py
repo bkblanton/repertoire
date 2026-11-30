@@ -518,7 +518,7 @@ def test_trimmed_pgn_notations_applies_managed_nags_and_preserves_other_nags(tmp
     path.with_suffix('.coverage.json').write_text(json.dumps(on_value))
     bundle = load([path], strict=False)[0]
     cov_md = '\n'.join(coverage_section(bundle, bundle_refs(bundle), 10))
-    assert 'Engine move evaluation notations (!, ?!, ?, ??) were applied to the trimmed PGN' in cov_md
+    assert 'Engine move evaluation notations (!, !?, ?!, ?, ??) were applied to the trimmed PGN' in cov_md
 
 
 def test_apply_move_notations_preserves_existing_good_move_between_5_and_10_pp():
@@ -561,3 +561,43 @@ def test_apply_move_notations_preserves_existing_good_move_between_5_and_10_pp()
     stats_plain = apply_move_notations([g_plain], evals)
     assert stats_plain['unchanged'] == 2 and stats_plain['nodes_changed'] == 0
     assert chess.pgn.NAG_GOOD_MOVE not in g_plain.variations[0].nags
+
+
+def test_apply_move_notations_interesting_move_upgrade_and_preservation():
+    from repertoire.coverage import apply_move_notations
+    from repertoire.evals import Evaluation
+
+    # 1.e4 $5 (sound -> keep !?), 1...e5 $6 (inaccuracy + DB +7pp -> upgrade to !?),
+    # 2.Nc3 $5 (plain inaccuracy -> keep !?), 2...Nf6 $5 (mistake -> overwrite with ?).
+    g = chess.pgn.read_game(io.StringIO('1. e4 $5 e5 $6 2. Nc3 $5 Nf6 $5 *\n'))
+    assert g is not None
+    evals = {
+        position(''): Evaluation(
+            depth=30, knodes=10, pvs=[{'cp': 20, 'line': 'e2e4'}], source='export', retrieved_at='now'
+        ),
+        position('e4'): Evaluation(
+            depth=30, knodes=10, pvs=[{'cp': 20, 'line': 'c7c5'}], source='export', retrieved_at='now'
+        ),
+        position('e4 e5'): Evaluation(
+            depth=30, knodes=10, pvs=[{'cp': 100, 'line': 'g1f3'}], source='export', retrieved_at='now'
+        ),
+        position('e4 e5 Nc3'): Evaluation(
+            depth=30, knodes=10, pvs=[{'cp': 20, 'line': 'b8c6'}], source='export', retrieved_at='now'
+        ),
+        position('e4 e5 Nc3 Nf6'): Evaluation(
+            depth=30, knodes=10, pvs=[{'cp': 160, 'line': 'f1c4'}], source='export', retrieved_at='now'
+        ),
+    }
+    db_gains = {
+        (position('e4'), 'e7e5'): (7.0, 3.5),
+    }
+    stats = apply_move_notations([g], evals, db_gains=db_gains)
+    assert stats['updated'] == 2 and stats['unchanged'] == 2 and stats['nodes_changed'] == 2
+    n1 = g.variations[0]
+    n2 = n1.variations[0]
+    n3 = n2.variations[0]
+    n4 = n3.variations[0]
+    assert set(n1.nags) == {chess.pgn.NAG_SPECULATIVE_MOVE}
+    assert set(n2.nags) == {chess.pgn.NAG_SPECULATIVE_MOVE}
+    assert set(n3.nags) == {chess.pgn.NAG_SPECULATIVE_MOVE}
+    assert set(n4.nags) == {chess.pgn.NAG_MISTAKE}

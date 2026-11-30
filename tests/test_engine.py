@@ -13,6 +13,7 @@ from repertoire.engine import (
     _occurrence_matches,
     analyze,
     cp_judgement,
+    database_move_gain,
     exits_summary,
     expected_score,
     is_recapture,
@@ -731,3 +732,83 @@ def test_engine_notations_audit_accepts_union_of_score_and_cp_thresholds(tmp_pat
     eng_md = '\n'.join(engine_section(bundle, refs, 10))
     assert '50-99 cp' in eng_md and '100-299 cp' in eng_md and '300+ cp' in eng_md
     assert '-105 cp' in eng_md
+
+
+def test_interesting_move_classification_and_audit():
+    from repertoire.report.sections import _notation_basis
+
+    pos = position('e4 e5 Nf3')
+    child_pos = position('e4 e5 Nf3 Nf6')
+    # Black loses ~7.3 pp (80 cp): inaccuracy (?!).
+    inacc_evals = {
+        pos: evaluation(cp=-20, line='b8c6'),
+        child_pos: evaluation(cp=60, line='d2d4'),
+    }
+    # Eligible !?: inaccuracy + DB gain >= +5 pp with 95% LCB > 0.
+    interesting = move_evaluation_nag(pos, 'g8f6', inacc_evals, db_gain=(6.2, 3.1))
+    assert interesting['expected_nag'] == chess.pgn.NAG_SPECULATIVE_MOVE
+    assert interesting['db_gain_pp'] == 6.2 and interesting['db_gain_lcb_pp'] == 3.1
+    # On an eligible !? move, existing ?! is NOT accepted via CP union — it gets upgraded to !?.
+    assert not _occurrence_matches(
+        frozenset({chess.pgn.NAG_DUBIOUS_MOVE}),
+        interesting['expected_nag'],
+        interesting['sharpness_verified'],
+        cp_nag=interesting['cp_nag'],
+        loss_cp=interesting['loss_cp'],
+    )
+    assert not _occurrence_matches(
+        frozenset(),
+        interesting['expected_nag'],
+        interesting['sharpness_verified'],
+        cp_nag=interesting['cp_nag'],
+        loss_cp=interesting['loss_cp'],
+    )
+    assert _occurrence_matches(
+        frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}),
+        interesting['expected_nag'],
+        interesting['sharpness_verified'],
+        cp_nag=interesting['cp_nag'],
+        loss_cp=interesting['loss_cp'],
+    )
+
+    # Not eligible if LCB <= 0 (noisy small sample) or DB gain < +5 pp.
+    noisy = move_evaluation_nag(pos, 'g8f6', inacc_evals, db_gain=(8.0, -0.5))
+    assert noisy['expected_nag'] == chess.pgn.NAG_DUBIOUS_MOVE
+    small_gain = move_evaluation_nag(pos, 'g8f6', inacc_evals, db_gain=(4.9, 2.0))
+    assert small_gain['expected_nag'] == chess.pgn.NAG_DUBIOUS_MOVE
+
+    # Mistake (>= 10 pp) is NEVER upgraded to !?, even with huge DB gain.
+    mistake_evals = {
+        pos: evaluation(cp=-20, line='b8c6'),
+        child_pos: evaluation(cp=120, line='d2d4'),
+    }
+    mistake = move_evaluation_nag(pos, 'g8f6', mistake_evals, db_gain=(9.0, 6.0))
+    assert mistake['expected_nag'] == chess.pgn.NAG_MISTAKE
+
+    # Manual !? is preserved on sound moves, ! moves, and plain ?! inaccuracies,
+    # and only flagged as inaccurate on ? mistakes or ?? blunders.
+    assert _occurrence_matches(frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}), None, True)
+    assert _occurrence_matches(frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}), chess.pgn.NAG_GOOD_MOVE, True)
+    assert _occurrence_matches(frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}), chess.pgn.NAG_DUBIOUS_MOVE, True)
+    assert not _occurrence_matches(frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}), chess.pgn.NAG_MISTAKE, True)
+    assert not _occurrence_matches(frozenset({chess.pgn.NAG_SPECULATIVE_MOVE}), chess.pgn.NAG_BLUNDER, True)
+
+    # Pure database move gain works for both own and opponent moves and respects sparse_threshold.
+    p_e4 = position('e4')
+    p_e4e5 = position('e4 e5')
+    p_e4e5nc3 = position('e4 e5 Nc3')
+    evidence = {
+        # Opponent turn (Black): overall Black score = 40%; e7e5 scores 50% (+10 pp for Black).
+        p_e4: data(600, 0, 400, [('e7e5', 200, 0, 200), ('c7c5', 400, 0, 200)]),
+        # After White's own move 2.Nc3: White scores 60% vs 50% arrival (+10 pp for White).
+        p_e4e5nc3: data(240, 0, 160),
+    }
+    arrivals = {p_e4e5: [200, 0, 200]}
+    opp_gain = database_move_gain(p_e4, 'e7e5', evidence, arrivals, True, sparse_threshold=30)
+    assert opp_gain is not None and opp_gain[0] == pytest.approx(10.0) and opp_gain[1] > 0
+    own_gain = database_move_gain(p_e4e5, 'b1c3', evidence, arrivals, True, sparse_threshold=30)
+    assert own_gain is not None and own_gain[0] == pytest.approx(10.0) and own_gain[1] > 0
+    assert database_move_gain(p_e4e5, 'b1c3', evidence, arrivals, True, sparse_threshold=500) is None
+
+    basis = _notation_basis(dict(expected_nag='!?', loss_pp=6.5, loss_cp=70, db_gain_pp=7.2, best_move_san='Nc6'))
+    assert basis == 'inaccuracy (-6.5 pp, -70 cp); DB +7.2 pp; best Nc6'
