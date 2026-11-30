@@ -601,3 +601,48 @@ def test_apply_move_notations_interesting_move_upgrade_and_preservation():
     assert set(n2.nags) == {chess.pgn.NAG_SPECULATIVE_MOVE}
     assert set(n3.nags) == {chess.pgn.NAG_SPECULATIVE_MOVE}
     assert set(n4.nags) == {chess.pgn.NAG_MISTAKE}
+
+
+def test_chapter_coverage_scores_and_report_sections(tmp_path, monkeypatch):
+    from repertoire.report.generate import generate
+
+    path, cache = score(tmp_path, monkeypatch, {'e7e5': 900, 'd7d6': 50, 'g8f6': 50})
+    value = coverage.run(path, cache, 12, critical=False)
+    by_id = {c['id']: c for c in value['at_goal']['chapters']}
+
+    # Open games (1...e5, 90% reach) is completely kept at 1 in 12: score unchanged, 0% leaving earlier.
+    open_ch = by_id['open']
+    assert open_ch['kept'] == open_ch['decisions']
+    assert open_ch['leaving_earlier'] == pytest.approx(0.0)
+    assert open_ch['change_pp'] == pytest.approx(0.0)
+    assert open_ch['score']['raw_empirical_score'] == pytest.approx(
+        open_ch['levels'][-1]['score']['raw_empirical_score'], abs=1e-12
+    )
+
+    # Pirc (1...d6, 5% reach) has its entry position cut at 1 in 12: 100% of chapter games leave earlier,
+    # scoring its entry database baseline (50%) instead of the full chapter score (70%).
+    pirc_ch = by_id['pirc']
+    assert pirc_ch['leaving_earlier'] == pytest.approx(1.0)
+    assert pirc_ch['score']['raw_empirical_score'] == pytest.approx(0.5)
+    assert pirc_ch['levels'][-1]['score']['raw_empirical_score'] == pytest.approx(0.7)
+    assert pirc_ch['change_pp'] == pytest.approx(-20.0)
+    # Chapter levels are present and monotonic in kept moves.
+    assert [r['kept'] for r in pirc_ch['levels']] == sorted(r['kept'] for r in pirc_ch['levels'])
+
+    # Render full report + chapter pages and verify both the main report column and chapter sections.
+    generate([path], tmp_path / 'report.md', tmp_path / 'summary.md', strict=False)
+    main_md = (tmp_path / 'report.md').read_text(encoding='utf-8')
+    assert '| Chapter | Moves kept | Share kept | New repertoire score |' in main_md
+    assert '50.0%<br>-20.0%' in main_md
+
+    pirc_md = (tmp_path / 'chapters' / 'W1.md').read_text(encoding='utf-8')
+    assert '[Coverage goal](#white-chapter-1-coverage)' in pirc_md
+    assert '## Coverage goal' in pirc_md
+    assert '| Coverage goal | Chapter moves | Games leaving prep earlier | Score | Change |' in pirc_md
+    assert '**Where preparation now ends at 1 in 12 games**' in pirc_md
+    assert '[Overall coverage goal](../report.md#white-coverage)' in pirc_md
+    assert '[white-1-in-12.pgn](../trimmed/white-1-in-12.pgn)' in pirc_md
+
+    alekhine_md = (tmp_path / 'chapters' / 'W2.md').read_text(encoding='utf-8')
+    assert '## Coverage goal' in alekhine_md
+    assert 'left out of the trimmed PGN' in alekhine_md

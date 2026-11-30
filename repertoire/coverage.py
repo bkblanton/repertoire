@@ -57,6 +57,7 @@ from .evaluate import (
     best_routes,
     by_position,
     coverage,
+    reaches,
     stopping_vector,
     summarize,
 )
@@ -73,7 +74,7 @@ from .score import (
     entry_positions,
     load_config,
 )
-from .uncertainty import Posterior, difference_interval, paired_variance
+from .uncertainty import Gradient, Posterior, difference_interval, paired_variance
 
 CONFIG_KEY = COVERAGE_KEY
 CRITICAL_KEY = CRITICAL_COVERAGE_KEY
@@ -231,6 +232,18 @@ class Coverage:
         # Your moves games reach: one per position, however many occurrences a repetition loop gives it.
         self.decisions = {position_of(k) for k in self.full.own if self.reach[k] > 0 or k in self.unknown}
         self.gradient = self.full.posterior.gradient(self.roots)
+        self.chapter_starts: dict[str, Weights] = {
+            s['id']: cast(Weights, s['starts']) for s in analysis.scopes() if s['chapter'] is not None
+        }
+        self._chapter_entries: list[Position] = list(
+            dict.fromkeys(e for starts in self.chapter_starts.values() for e in starts)
+        )
+        self._full_eval: Repertoire | None = None
+        self._full_chapter_gradients: dict[str, Gradient] = {}
+        self._chapter_decisions: dict[str, set[Position]] = {
+            c['id']: {p for p in self.decisions if c['id'] in self.graph.nodes[p].chapters}
+            for c in self.graph.chapters
+        }
 
     def repertoire(self, transitions: Transitions) -> Repertoire:
         order = topology(transitions, list(self.roots))
@@ -565,7 +578,118 @@ class Coverage:
         ids = order if order is not None else [c['id'] for c in self.graph.chapters]
         return [cid for cid in ids if cid in recorded]
 
-    def details(self, level: Level, order: Sequence[str] | None = None) -> JsonObject:
+    def _eval_repertoire(self, rep: Repertoire) -> Repertoire:
+        """A Repertoire that also evaluates any chapter entry omitted from `rep` (cut or disconnected)."""
+        missing = [e for e in self._chapter_entries if e not in rep.values]
+        if not missing:
+            return rep
+        transitions: Transitions = dict(rep.transitions)
+        for e in missing:
+            transitions.setdefault(e, {})
+        order = topology(transitions, [*self.roots, *missing])
+        model = prepare(self.graph, transitions, order, self.color, self.evidence)
+        raw = empirical(model, self.color)
+        values = backward(model, order, raw, self.sparse)
+        posterior = Posterior(model, order, self.color, self.prior, self.sparse)
+        return Repertoire(transitions, order, model, raw, values, posterior)
+
+    def _full_eval_repertoire(self) -> Repertoire:
+        if self._full_eval is None:
+            self._full_eval = self._eval_repertoire(self.full)
+        return self._full_eval
+
+    def chapter_row(
+        self,
+        level: Level,
+        cid: str,
+        *,
+        eval_rep: Repertoire | None = None,
+        kept: set[Position] | None = None,
+    ) -> JsonObject:
+        """One chapter's moves kept, games leaving prep earlier, and conditional score at `level`."""
+        recorded = self._chapter_decisions.get(cid, set())
+        kept_set = self.kept(level) if kept is None else kept
+        kept_count = len(recorded & kept_set)
+        decisions_count = len(recorded)
+        starts = self.chapter_starts.get(cid, {})
+        row: JsonObject = dict(
+            goal=level.goal,
+            threshold=1 / level.goal if level.goal else 0.0,
+            decisions=decisions_count,
+            kept=kept_count,
+            dropped=decisions_count - kept_count,
+        )
+        if not starts:
+            row.update(
+                leaving_earlier=None,
+                score=None,
+                change_pp=None,
+                change_bounds_pp=None,
+                change_interval_pp=None,
+            )
+            return row
+        full_eval = self._full_eval_repertoire()
+        rep = self._eval_repertoire(level.repertoire) if eval_rep is None else eval_rep
+        full_vec = cast(np.ndarray, sum(w * full_eval.values[e] for e, w in starts.items()))
+        trimmed_vec = cast(np.ndarray, sum(w * rep.values[e] for e, w in starts.items()))
+        ch_reach = reaches(rep.model, rep.order, rep.raw, starts)
+        leaving_earlier = 0.0
+        cost_vec = np.zeros(8)
+        lost = 0.0
+        added = 0.0
+        for k in rep.order:
+            flow = ch_reach[k]
+            if not flow:
+                continue
+            if k in level.cut:
+                leaving_earlier += flow
+                cost_vec = cost_vec + flow * (full_eval.values[k] - rep.values[k])
+                lost += flow * float(full_eval.values[k][UNKNOWN])
+                added += flow * float(rep.values[k][UNKNOWN])
+                continue
+            for b, (p, s) in zip(rep.model[k].branches, rep.raw[k]):
+                if b.target is not None or b.move is None or not p:
+                    continue
+                target = full_eval.transitions.get(k, {}).get(b.move, (None, None))[0]
+                if target in level.cut:
+                    leaving_earlier += flow * p
+                    stop = stopping_vector(b, s, self.sparse)
+                    cost_vec = cost_vec + flow * p * (full_eval.values[target] - stop)
+                    lost += flow * p * float(full_eval.values[target][UNKNOWN])
+                    added += flow * p * float(stop[UNKNOWN])
+        if not np.allclose(full_vec - trimmed_vec, cost_vec, atol=1e-9):
+            raise AssertionError(f'Chapter coverage cut costs do not reproduce score change for {cid}')
+        known = -100 * float(cost_vec[KNOWN])
+        lost_pp, added_pp = 100 * lost, 100 * added
+        change_pp = known if not lost_pp and not added_pp else None
+        change_bounds_pp = [known - lost_pp, known + added_pp]
+        full_grad = self._full_chapter_gradients.get(cid)
+        if full_grad is None:
+            full_grad = full_eval.posterior.gradient(starts)
+            self._full_chapter_gradients[cid] = full_grad
+        trimmed_grad = rep.posterior.gradient(starts)
+        mean = trimmed_grad['mean'][COMPLETED] - full_grad['mean'][COMPLETED]
+        row.update(
+            leaving_earlier=float(leaving_earlier),
+            score=summarize(trimmed_vec, rep.posterior.mixture(starts)),
+            change_pp=change_pp,
+            change_bounds_pp=change_bounds_pp,
+            change_interval_pp=[
+                float(v)
+                for v in difference_interval(
+                    mean, paired_variance(full_eval.posterior, full_grad, rep.posterior, trimmed_grad)
+                )
+            ],
+        )
+        return row
+
+    def details(
+        self,
+        level: Level,
+        order: Sequence[str] | None = None,
+        levels: Sequence[Level] | None = None,
+        base: Level | None = None,
+    ) -> JsonObject:
         """At your goal: every cut and every move it drops, each move counted under the first cut on its most
         common route, so both add up to the totals."""
         routes = self.lines()
@@ -625,11 +749,35 @@ class Coverage:
                 )
             )
         kept = self.kept(level)
+        chosen_eval = self._eval_repertoire(level.repertoire)
+        level_evals: list[tuple[Level, Repertoire, set[Position]]] = []
+        if levels is not None:
+            for lv in levels:
+                lv_eval = chosen_eval if lv is level else self._eval_repertoire(lv.repertoire)
+                level_evals.append((lv, lv_eval, self.kept(lv)))
         chapters = []
         ordered_chapters = apply_order(self.graph.chapters, order, lambda c: c['id'])
+        has_protection = base is not None and level is not base
         for c in ordered_chapters:
-            recorded = {p for p in self.decisions if c['id'] in self.graph.nodes[p].chapters}
-            chapters.append(dict(id=c['id'], decisions=len(recorded), kept=len(recorded & kept)))
+            cid = c['id']
+            chosen_row = self.chapter_row(level, cid, eval_rep=chosen_eval, kept=kept)
+            entry: JsonObject = dict(
+                id=cid,
+                decisions=chosen_row['decisions'],
+                kept=chosen_row['kept'],
+                leaving_earlier=chosen_row['leaving_earlier'],
+                score=chosen_row['score'],
+                change_pp=chosen_row['change_pp'],
+                change_bounds_pp=chosen_row['change_bounds_pp'],
+                change_interval_pp=chosen_row['change_interval_pp'],
+            )
+            if level_evals:
+                entry['levels'] = [
+                    self.chapter_row(lv, cid, eval_rep=lv_eval, kept=lv_kept)
+                    for lv, lv_eval, lv_kept in level_evals
+                ]
+                entry['protected_row'] = chosen_row if has_protection else None
+            chapters.append(entry)
         # Recorded moves you never play: alternatives that lost, and moves at positions games never reach.
         played = {
             (position_of(k), m)
@@ -1033,9 +1181,10 @@ def analyze(
         order,
         (result.full.transitions, result.full.order, result.full.model, result.full.raw),
     )
-    rows, base_chosen = [], None
+    rows, level_objects, base_chosen = [], [], None
     for level_goal in goals(goal):
         level = result.level(level_goal)
+        level_objects.append(level)
         rows.append(result.row(level))
         if level_goal == goal:
             base_chosen = level
@@ -1053,7 +1202,7 @@ def analyze(
         raise AssertionError('The trimmed PGN does not reproduce the trimmed repertoire')
     analysis.require_source('coverage analysis')
     color = analysis.saved['color']
-    details = result.details(chosen, ordering['ids'])
+    details = result.details(chosen, ordering['ids'], levels=level_objects, base=base_chosen)
     details['protected'] = protected
     details['pgn'] = dict(pgn, path=f'{TRIMMED_DIRECTORY}/{pgn_name(color, goal)}')
     value: JsonObject = dict(

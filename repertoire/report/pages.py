@@ -30,6 +30,7 @@ from .sections import (
     NO_EVALUATIONS,
     alternatives_section,
     branch_spread_section,
+    chapter_coverage_section,
     chapter_main_opening_line,
     chapter_openings_section,
     character_section,
@@ -216,6 +217,7 @@ def chapter_page(
         ('strengths', 'Strengths'),
         ('engine', 'Engine view'),
         ('transpositions', 'Transpositions'),
+        ('coverage', 'Coverage goal'),
         ('gaps', 'Equivalent gap reach'),
         ('prepared-depth', 'Prepared-depth distribution'),
         ('spread', 'Branch score spread'),
@@ -353,6 +355,9 @@ def chapter_page(
         'No transpositions, free transpositions, or study warnings in this chapter.',
         '',
     ]
+    text += chapter_coverage_section(
+        bundle, cid, refs, max(chapter_top, 10), level='##', anchor=f'{anchor}-coverage'
+    ) or section('## Coverage goal', f'{anchor}-coverage') + ['Coverage analysis pending.', '']
     text += gap_section(char, level='##', refs=refs, top=chapter_top, anchor=f'{anchor}-gaps')
     text += depth_section(preparation.get(cid), level='##', anchor=f'{anchor}-prepared-depth')
     text += branch_spread_section(char, level='##', anchor=f'{anchor}-spread') or section(
