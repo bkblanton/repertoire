@@ -1008,9 +1008,7 @@ def chapter_coverage_section(
         for item in (protected.get('positions') or [])
         if cid in (item.get('chapter_attribution') or {}).get('source_ids', [])
     ]
-    chapter_cuts = [
-        c for c in details['cuts'] if cid in (c.get('chapter_attribution') or {}).get('source_ids', [])
-    ]
+    chapter_cuts = [c for c in details['cuts'] if cid in (c.get('chapter_attribution') or {}).get('source_ids', [])]
     ch_levels = chapter_cov.get('levels') or []
     prow = chapter_cov.get('protected_row')
 
@@ -1026,9 +1024,7 @@ def chapter_coverage_section(
     if chapter_cov.get('score'):
         full_score = ch_levels[-1]['score'] if ch_levels and ch_levels[-1].get('score') else None
         if full_score is not None:
-            score_phrase = (
-                f', scoring {bounded_score(chapter_cov["score"])} instead of {bounded_score(full_score)}'
-            )
+            score_phrase = f', scoring {bounded_score(chapter_cov["score"])} instead of {bounded_score(full_score)}'
         else:
             score_phrase = f', scoring {bounded_score(chapter_cov["score"])}'
         if chapter_cov.get('leaving_earlier') is not None:

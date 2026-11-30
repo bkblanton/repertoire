@@ -241,8 +241,7 @@ class Coverage:
         self._full_eval: Repertoire | None = None
         self._full_chapter_gradients: dict[str, Gradient] = {}
         self._chapter_decisions: dict[str, set[Position]] = {
-            c['id']: {p for p in self.decisions if c['id'] in self.graph.nodes[p].chapters}
-            for c in self.graph.chapters
+            c['id']: {p for p in self.decisions if c['id'] in self.graph.nodes[p].chapters} for c in self.graph.chapters
         }
 
     def repertoire(self, transitions: Transitions) -> Repertoire:
@@ -773,8 +772,7 @@ class Coverage:
             )
             if level_evals:
                 entry['levels'] = [
-                    self.chapter_row(lv, cid, eval_rep=lv_eval, kept=lv_kept)
-                    for lv, lv_eval, lv_kept in level_evals
+                    self.chapter_row(lv, cid, eval_rep=lv_eval, kept=lv_kept) for lv, lv_eval, lv_kept in level_evals
                 ]
                 entry['protected_row'] = chosen_row if has_protection else None
             chapters.append(entry)
