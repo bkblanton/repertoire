@@ -2576,6 +2576,33 @@ def entry_routes_section(
     )
 
 
+def chapter_main_opening_line(bundle: Bundle, cid: str, refs: Chapters) -> str | None:
+    """One-line summary of the chapter's main opening (at its deepest >50% majority-flow position), or None."""
+    data = bundle.get('openings')
+    scope = next((s for s in (data or {}).get('chapters', []) if s['id'] == cid), None)
+    main = (scope or {}).get('main_opening')
+    if not main or not main.get('name'):
+        return None
+    identity = main.get('id') or main['name']
+    label = escape(main['name'])
+    if identity in refs.opening_anchors:
+        label = f'[{label}](#{refs.opening_anchors[identity]})'
+    meta: list[str] = []
+    if main.get('eco'):
+        meta.append(escape(main['eco']))
+    share = main.get('share')
+    if share is not None and share < 1 - 1e-9:
+        meta.append(f'{percentage(share)} of arrivals')
+    detail = f" ({', '.join(meta)})" if meta else ''
+    pos_text = ''
+    if main.get('position') and main.get('line') and main['line'] != '(PGN root)':
+        pos_link = refs.position_cell({'position': main['position'], 'line': main['line']})
+        reach = main.get('reach')
+        reach_part = f' ({percentage(reach)} of chapter games)' if reach is not None else ''
+        pos_text = f', at {pos_link}{reach_part}'
+    return f'{label}{detail}{pos_text}'
+
+
 def chapter_openings_section(bundle: Bundle, cid: str, refs: Chapters, top: int, anchor: str) -> list[str]:
     """Openings reached after entering one chapter; reach is a share of the games that enter it."""
     text = section('## Openings reached', anchor)
@@ -2593,6 +2620,9 @@ def chapter_openings_section(bundle: Bundle, cid: str, refs: Chapters, top: int,
         f'across the whole repertoire. {about("opening-names")}.',
         '',
     ]
+    main_opening = chapter_main_opening_line(bundle, cid, refs)
+    if main_opening:
+        text += [f"**Main opening:** {main_opening}. {about('main-opening')}.", '']
     if not rows:
         return text + ['No named opening is reached from this chapter.', '']
     text += opening_table(rows[:top], refs, refs.opening_anchors, chapters=False)
@@ -2638,6 +2668,46 @@ def openings_section(bundle: Bundle, refs: Chapters) -> list[str]:
             f'<summary>Remaining {len(rows) - 20} openings</summary>',
             '',
             *opening_table(rows[20:], refs, anchors),
+            '</details>',
+            '',
+        ]
+    chapter_scopes = {s['id']: s for s in data.get('chapters', [])}
+    if any((chapter_scopes.get(c['id']) or {}).get('main_opening') for c in bundle['report']['chapters']):
+        by_chapter: list[list[Cell]] = []
+        for c in bundle['report']['chapters']:
+            cid = c['id']
+            index = refs.entries[cid][0]
+            chapter_link = f"[{color[0].upper()}{index}. {escape(c['name'])}](#{refs.anchor(cid)})"
+            main = (chapter_scopes.get(cid) or {}).get('main_opening')
+            if main and main.get('name'):
+                identity = main.get('id') or main['name']
+                opening_cell = (
+                    f"[{escape(main['name'])}](#{anchors[identity]})" if identity in anchors else escape(main['name'])
+                )
+                meta: list[str] = []
+                if main.get('eco'):
+                    meta.append(escape(main['eco']))
+                if main.get('share') is not None and main['share'] < 1 - 1e-9:
+                    meta.append(f"{percentage(main['share'])} of arrivals")
+                if meta:
+                    opening_cell += '<br>' + ' · '.join(meta)
+                pos_cell = (
+                    refs.position_cell({'position': main['position'], 'line': main['line']})
+                    if main.get('position') and main.get('line') and main['line'] != '(PGN root)'
+                    else 'n/a'
+                )
+                reach_str = percentage(main.get('reach'))
+            else:
+                opening_cell, pos_cell, reach_str = 'unavailable', 'n/a', 'n/a'
+            by_chapter.append([chapter_link, opening_cell, pos_cell, reach_str])
+        text += [
+            '<details>',
+            '<summary>Main opening by chapter</summary>',
+            '',
+            "Each chapter's main opening at the deepest prepared position visited by more than half of the games "
+            f'entering it. {about("main-opening")}.',
+            '',
+            *table(['Chapter', 'Main opening', 'Majority-flow position', 'Share of chapter games'], by_chapter),
             '</details>',
             '',
         ]

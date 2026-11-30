@@ -72,6 +72,8 @@ TEXT_COLUMNS = (
     'Common reply',
     'Observed alternative',
     'Opening',
+    'Main opening',
+    'Majority-flow position',
     'Most common opening',
     'ECO',
     'Current names',

@@ -260,6 +260,8 @@ The full report has an opening table for each color with every opening reached. 
 
 The **opening source** under each line shows the last name carried by the largest share of arrivals, followed by that share when other names also contribute. Position rows combine every route; move rows count only arrivals through that move; chapter tables follow the chapter's own moves.
 
+Each chapter page also reports a **main opening** in its summary list and at the top of *Openings reached*, and the full report collects them in a collapsed *Main opening by chapter* table under *Openings reached*: extending the strict `> 50%` majority-flow rule across prepared positions before and after chapter entry (under the chapter's comparison policy) gives a mathematically unique deepest prepared position visited by more than half of the games entering the chapter, and walking that `> 50%` chain takes its opening name (exact or most common inherited source) while skipping ECO parent-name regressions where a deeper position resets to a broader parent of the current name.
+
 ### Opponent ratings
 
 The Explorer's average rating describes the player who made the move. At your turn, the opponent rating comes from their previous move's row in the parent table. At their turn, it is the game-weighted average over their replies. White's starting position has no previous opponent move and shows n/a.

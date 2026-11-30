@@ -8,6 +8,7 @@ from helpers import data, graph, position, run_fixture
 
 from repertoire.openings import (
     analyze,
+    chapter_main_opening,
     chapter_openings,
     chapter_sources,
     classify,
@@ -22,8 +23,8 @@ from repertoire.openings import (
 from repertoire.preparation import Evaluator, Evaluators, chess_facts
 from repertoire.report.links import Chapters
 from repertoire.report.markdown import table
-from repertoire.report.pages import opening_details_page
-from repertoire.report.sections import chapter_openings_section, openings_section
+from repertoire.report.pages import chapter_page, opening_details_page
+from repertoire.report.sections import chapter_main_opening_line, chapter_openings_section, openings_section
 from repertoire.sharpness import recursive_wdl
 
 
@@ -484,11 +485,168 @@ def test_chapter_page_openings_table_drops_chapter_column(tmp_path):
     row = dict(**catalog[identity], reach=total, chapter_ids=['1'], **cohort(ev, entries, total, recursive_wdl(ev)))
     report = dict(color='white', chapters=g.chapters)
     cid = g.chapters[0]['id']
-    scope = dict(id=cid, status='resolved', openings=[row])
+    main = dict(
+        id=identity,
+        name='Family: One',
+        eco='A00',
+        share=1.0,
+        position=position('Nf3 d5'),
+        line='1.Nf3 1...d5',
+        reach=1.0,
+    )
+    scope = dict(id=cid, status='resolved', openings=[row], main_opening=main)
     bundle = dict(report=report, openings=dict(openings=[row], chapters=[scope]))
     refs = Chapters(report, bundle['openings'])
     text = '\n'.join(chapter_openings_section(bundle, cid, refs, 10, 'x-openings'))
     assert text.startswith('<a id="x-openings"></a>') and '## Openings reached' in text
     assert '[Family: One](#white-opening-1)' in text and '| Chapters |' not in text
+    assert '**Main opening:** [Family: One](#white-opening-1) (A00)' in text
+    assert '#def-main-opening' in text
     assert 'share of the games that enter it' in text
     assert 'pending' in '\n'.join(chapter_openings_section(dict(report=report), cid, refs, 10, 'x'))
+
+
+def test_chapter_main_opening_follows_post_entry_majority_and_prevents_parent_regression(tmp_path):
+    # Entry at 1. e4 c5 2. Nc3 Nc6 3. g3 (Fianchetto), response 3... g6 resets in ECO to parent (Closed),
+    # then 4. Bg2 (70%) continues; 4. d3 (30%) is below 50%.
+    g = graph(tmp_path, '1. e4 c5 2. Nc3 Nc6 3. g3 g6 4. Bg2 (4. d3 d6) 4... Bg7 *')
+    e = {k: data(50, 0, 50, [(m, 50, 0, 50) for m in n.edges]) for k, n in g.nodes.items()}
+    e[position('e4 c5 Nc3 Nc6 g3 g6')] = data(100, 0, 0, [('f1g2', 70, 0, 0), ('d2d3', 30, 0, 0)])
+    e[position('e4 c5 Nc3 Nc6 g3 g6 Bg2 Bg7')] = data(50, 0, 50)
+    e[position('e4 c5 Nc3 Nc6 g3 g6 d3 d6')] = data(50, 0, 50)
+    ev = Evaluator(g, False, e, chess_facts(g, False, e))
+    names = {}
+    named(names, position('e4 c5'), 'Sicilian Defense', 'B20')
+    named(names, position('e4 c5 Nc3'), 'Sicilian Defense: Closed', 'B23')
+    named(names, position('e4 c5 Nc3 Nc6 g3'), 'Sicilian Defense: Closed, Fianchetto Variation', 'B23')
+    # Simulated ECO parent-name regression after Black's response 3...g6.
+    named(names, position('e4 c5 Nc3 Nc6 g3 g6'), 'Sicilian Defense: Closed', 'B25')
+    catalog, exact, _, _ = classify(g, names, ev.facts, False)
+    roots = {g.roots[0]: 1.0}
+    entry = position('e4 c5 Nc3 Nc6 g3')
+    chapter = dict(id='1', entries=[dict(position=entry)], score=dict(first_entry_weights={entry: 1.0}))
+    entry_flow = name_flow(ev, roots, exact, stop_at={entry})
+    post_flow = name_flow(ev, {entry: 1.0}, exact, initial={entry: {exact[entry]: 1.0}})
+    post_sources = {k: most_common_source(v) for k, v in post_flow.items()}
+    main = chapter_main_opening(ev, chapter, roots, catalog, exact, entry_flow, post_sources)
+    assert main is not None
+    # Deepest >50% position is after 4. Bg2 Bg7 (70%), and parent regression to Closed at 3...g6 is skipped.
+    assert main['name'] == 'Sicilian Defense: Closed, Fianchetto Variation'
+    assert main['position'] == position('e4 c5 Nc3 Nc6 g3 g6 Bg2 Bg7')
+    assert main['reach'] == pytest.approx(0.7)
+    assert main['share'] == pytest.approx(1.0)
+
+
+def test_chapter_main_opening_falls_back_to_pre_entry_anchor_when_entries_split(tmp_path):
+    # Three entries at 40%, 35%, 25% under 1. e4 e5 2. Nc3 -> no post-entry >50% node; anchor is 2. Nc3.
+    g = graph(tmp_path, '1. e4 e5 2. Nc3 d6 (2... Bb4 3. g3) (2... c6 3. d4) 3. g3 *')
+    e = {k: data(50, 0, 50, [(m, 50, 0, 50) for m in n.edges]) for k, n in g.nodes.items()}
+    vienna = position('e4 e5 Nc3')
+    e[vienna] = data(100, 0, 0, [('d7d6', 40, 0, 0), ('f8b4', 35, 0, 0), ('c7c6', 25, 0, 0)])
+    ev = Evaluator(g, True, e, chess_facts(g, True, e))
+    names = {}
+    named(names, vienna, 'Vienna Game', 'C25')
+    catalog, exact, _, _ = classify(g, names, ev.facts, True)
+    roots = {g.roots[0]: 1.0}
+    entries = [position('e4 e5 Nc3 d6'), position('e4 e5 Nc3 Bb4'), position('e4 e5 Nc3 c6')]
+    chapter = dict(
+        id='1',
+        entries=[dict(position=p) for p in entries],
+        score=dict(first_entry_weights={entries[0]: 0.4, entries[1]: 0.35, entries[2]: 0.25}),
+    )
+    entry_flow = name_flow(ev, roots, exact, stop_at=entries)
+    initial = {k: {identity: m / sum(entry_flow[k].values()) for identity, m in entry_flow[k].items()} for k in entries}
+    post_flow = name_flow(ev, chapter['score']['first_entry_weights'], exact, initial=initial)
+    post_sources = {k: most_common_source(v) for k, v in post_flow.items()}
+    main = chapter_main_opening(ev, chapter, roots, catalog, exact, entry_flow, post_sources)
+    assert main is not None
+    assert main['name'] == 'Vienna Game'
+    assert main['position'] == vienna
+    assert main['reach'] == pytest.approx(1.0)
+
+
+def test_chapter_main_opening_catches_post_entry_transpositional_convergence(tmp_path):
+    # Three <50% entries (45%, 35%, 20%) where the first two converge after entry to 80%.
+    g = graph(tmp_path, '1. d4 d5 2. c4 e6 3. e3 (3. Nf3 Nf6 4. e3) (3. a3 Nf6) 3... Nf6 4. Nf3 *')
+    e = {k: data(50, 0, 50, [(m, 50, 0, 50) for m in n.edges]) for k, n in g.nodes.items()}
+    qgd = position('d4 d5 c4 e6')
+    e[qgd] = data(100, 0, 0, [('e2e3', 45, 0, 0), ('g1f3', 35, 0, 0), ('a2a3', 20, 0, 0)])
+    ev = Evaluator(g, False, e, chess_facts(g, False, e))
+    names = {}
+    named(names, qgd, "Queen's Gambit Declined", 'D30')
+    converged = position('d4 d5 c4 e6 e3 Nf6 Nf3')
+    named(names, converged, "Queen's Gambit Declined: Converged Line", 'D35')
+    catalog, exact, _, _ = classify(g, names, ev.facts, False)
+    roots = {g.roots[0]: 1.0}
+    entries = [position('d4 d5 c4 e6 e3'), position('d4 d5 c4 e6 Nf3'), position('d4 d5 c4 e6 a3')]
+    chapter = dict(
+        id='1',
+        entries=[dict(position=p) for p in entries],
+        score=dict(first_entry_weights={entries[0]: 0.45, entries[1]: 0.35, entries[2]: 0.20}),
+    )
+    entry_flow = name_flow(ev, roots, exact, stop_at=entries)
+    initial = {k: {identity: m / sum(entry_flow[k].values()) for identity, m in entry_flow[k].items()} for k in entries}
+    post_flow = name_flow(ev, chapter['score']['first_entry_weights'], exact, initial=initial)
+    post_sources = {k: most_common_source(v) for k, v in post_flow.items()}
+    main = chapter_main_opening(ev, chapter, roots, catalog, exact, entry_flow, post_sources)
+    assert main is not None
+    assert main['name'] == "Queen's Gambit Declined: Converged Line"
+    assert main['position'] == converged
+    assert main['reach'] == pytest.approx(0.8)
+
+
+def test_chapter_page_shows_main_opening_in_summary_and_openings_section(tmp_path):
+    g = graph(tmp_path, '1. e4 e5 2. Nc3 Nc6 3. g3 *')
+    cid = g.chapters[0]['id']
+    pos = position('e4 e5 Nc3 Nc6 g3')
+    row = dict(
+        id='Vienna Game: Paulsen Variation',
+        name='Vienna Game: Paulsen Variation',
+        eco='C25',
+        reach=1.0,
+        entry_baseline=dict(raw_score=0.5),
+        repertoire_score=0.6,
+        expected_prepared_moves=2.0,
+        gap_coverage=dict(equivalent_gap_reach=0.1),
+        chapter_ids=[cid],
+    )
+    main = dict(
+        id='Vienna Game: Paulsen Variation',
+        name='Vienna Game: Paulsen Variation',
+        eco='C25',
+        share=0.65,
+        position=pos,
+        line='1.e4 1...e5 2.Nc3 2...Nc6 3.g3',
+        reach=1.0,
+    )
+    chapter = dict(
+        id=cid,
+        name='Chapter 1',
+        entries=[dict(position=pos, path=['e4', 'e5', 'Nc3', 'Nc6', 'g3'])],
+        score=dict(
+            entry_probability=0.1,
+            raw_empirical_score=0.6,
+            prepared_depth=dict(expected_answers=2.0),
+        ),
+        entry_baseline=dict(raw_score=0.5),
+    )
+    report = dict(color='white', chapters=[chapter], manifest=dict(sparse_threshold=30))
+    bundle = dict(
+        report=report,
+        openings=dict(openings=[row], chapters=[dict(id=cid, status='resolved', openings=[row], main_opening=main)]),
+    )
+    refs = Chapters(report, bundle['openings'])
+    line_text = chapter_main_opening_line(bundle, cid, refs)
+    assert line_text is not None
+    assert '[Vienna Game: Paulsen Variation](#white-opening-1) (C25, 65.0% of arrivals)' in line_text
+    assert '100.0% of chapter games' in line_text
+    page_text = '\n'.join(chapter_page(bundle, chapter, refs, (), 5, 20))
+    assert page_text.count('**Main opening:**') == 2
+    assert '- **Main opening:** [Vienna Game: Paulsen Variation](#white-opening-1)' in page_text
+    # Full report's Openings reached section includes the collapsed Main opening by chapter table.
+    bundle['openings']['coverage'] = dict(named_repertoire_positions=1, ever_classified_probability=1.0)
+    full_openings = '\n'.join(openings_section(bundle, refs))
+    assert '<summary>Main opening by chapter</summary>' in full_openings
+    assert '[W1. Chapter 1](#white-chapter-1)' in full_openings
+    assert '[Vienna Game: Paulsen Variation](#white-opening-1)<br>C25 · 65.0% of arrivals' in full_openings
+    assert '| Chapter | Main opening | Majority-flow position | Share of chapter games |' in full_openings

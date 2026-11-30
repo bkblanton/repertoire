@@ -30,6 +30,7 @@ from .sections import (
     NO_EVALUATIONS,
     alternatives_section,
     branch_spread_section,
+    chapter_main_opening_line,
     chapter_openings_section,
     character_section,
     common_positions_for_scope,
@@ -283,6 +284,9 @@ def chapter_page(
         '',
     ]
     facts: list[str] = []
+    main_opening = chapter_main_opening_line(bundle, cid, refs)
+    if main_opening:
+        facts.append(f"**Main opening:** {main_opening}. {about('main-opening')}.")
     ratings = chapter.get('opponent_ratings', {})
     evidence, entry = ratings.get('score_evidence') or {}, ratings.get('entry_baseline') or {}
     coverage = [

@@ -280,12 +280,113 @@ def chapter_openings(
     return scopes
 
 
+def chapter_main_opening(
+    evaluator: Evaluator,
+    chapter: JsonObject,
+    roots: Weights,
+    catalog: Mapping[str, JsonObject],
+    exact: Mapping[Position, str],
+    entry_flow: Mapping[Position, Mapping[str | None, float]],
+    post_sources: Mapping[Position, JsonObject | None],
+    *,
+    root_routes: Mapping[Position, Route] | None = None,
+) -> JsonObject | None:
+    """The opening at the deepest prepared position visited by strictly >50% of games entering a chapter.
+
+    Extends the strict >50% majority-flow rule across pre-entry ancestors and post-entry continuations under the
+    chapter's comparison policy. Because any two nodes with >50% visit probability must overlap on at least one
+    path in the acyclic graph, they form a totally ordered chain with a unique deepest node. Walking the chain
+    from shallowest to deepest skips ECO parent-name regressions (an exact or inherited name that is a listed
+    parent of the current opening).
+    """
+    starts = chapter_starts(chapter)
+    if not starts:
+        return None
+    total_starts = sum(starts.values())
+    norm_starts = {k: w / total_starts for k, w in starts.items()}
+    entry_set = set(norm_starts)
+
+    pre_chain: list[Position] = []
+    pre_share: dict[Position, float] = {}
+    if roots:
+        pre_mass = evaluator.reaches(roots, stop_at=entry_set)
+        pre_order = list(evaluator.values)
+        entry_total = sum(m for k, m in pre_mass.items() if position_of(k) in entry_set)
+        if entry_total > 0:
+            hit: dict[Position, float] = {}
+            for k in pre_order:
+                if position_of(k) in entry_set:
+                    hit[k] = 1.0
+                else:
+                    hit[k] = sum(e.probability * hit[e.target] for e in evaluator.edges[k])
+            pre_threshold = 0.5 * entry_total + 1e-12
+            for k in reversed(pre_order):
+                flow_k = pre_mass.get(k, 0.0) * hit.get(k, 0.0)
+                if flow_k > pre_threshold and position_of(k) not in entry_set:
+                    pre_chain.append(k)
+                    pre_share[k] = flow_k / entry_total
+
+    post_mass = evaluator.reaches(norm_starts)
+    post_order = list(evaluator.values)
+    post_threshold = 0.5 + 1e-12
+    post_chain = [k for k in reversed(post_order) if post_mass.get(k, 0.0) > post_threshold]
+
+    if post_chain:
+        deepest = post_chain[-1]
+        deepest_reach = float(post_mass[deepest])
+    elif pre_chain:
+        deepest = pre_chain[-1]
+        deepest_reach = float(pre_share[deepest])
+    else:
+        return None
+
+    current_id: str | None = None
+    current_share = 1.0
+    for k, is_post in [(n, False) for n in pre_chain] + [(n, True) for n in post_chain]:
+        pos = position_of(k)
+        if pos in exact:
+            src: JsonObject | None = dict(id=exact[pos], share=1.0)
+        elif is_post:
+            src = post_sources.get(pos)
+        else:
+            src = most_common_source(entry_flow.get(pos, {}))
+        if src is None or src['id'] is None:
+            continue
+        identity = cast(str, src['id'])
+        if current_id is not None and identity in catalog[current_id]['parent_ids']:
+            continue
+        current_id = identity
+        current_share = float(src['share'])
+
+    if current_id is None:
+        return None
+
+    if post_chain:
+        routes = root_routes if root_routes is not None else (evaluator.routes(roots) if roots else {})
+        witness = (
+            routes[deepest] if deepest in routes and routes[deepest][0] > 0 else evaluator.routes(norm_starts)[deepest]
+        )
+    else:
+        witness = evaluator.routes(roots, stop_at=entry_set)[deepest]
+    route = example(evaluator, witness)
+    return dict(
+        id=current_id,
+        name=catalog[current_id]['name'],
+        eco=catalog[current_id]['eco'],
+        share=current_share,
+        position=position_of(deepest),
+        line=route['line'],
+        reach=deepest_reach,
+    )
+
+
 def chapter_sources(
     evaluators: Evaluators,
     saved: JsonObject,
     exact: Mapping[Position, str],
     overall_flows: Mapping[Position, Mapping[str | None, float]],
     initials: dict[str, dict[Position, dict[str | None, float]]] | None = None,
+    entry_flows: dict[str, dict[Position, dict[str | None, float]]] | None = None,
 ) -> list[JsonObject]:
     """Most common opening source per board in each scope; `initials` collects each chapter's entry name flow."""
     scopes: list[JsonObject] = [
@@ -301,6 +402,8 @@ def chapter_sources(
             continue
         evaluator = evaluators(chapter['id'])
         entry_flow = name_flow(evaluator, manifest['root_weights'], exact, stop_at=starts)
+        if entry_flows is not None:
+            entry_flows[chapter['id']] = entry_flow
         initial: dict[Position, dict[str | None, float]] = {}
         for k in starts:
             incoming = entry_flow.get(k, {})
@@ -671,8 +774,30 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
         rows.append(row)
     _, classified_reach, _ = first_entries(evaluator, roots, set(exact))
     initials: dict[str, dict[Position, dict[str | None, float]]] = {}
-    sources = chapter_sources(evaluators, saved, exact, flows, initials)
+    entry_flows: dict[str, dict[Position, dict[str | None, float]]] = {}
+    sources = chapter_sources(evaluators, saved, exact, flows, initials, entry_flows)
     chapters = chapter_openings(evaluators, saved, catalog, regions, initials)
+    source_by_id = {s['id']: s for s in sources}
+    saved_by_id = {c['id']: c for c in saved['chapters']}
+    cached_routes: dict[int, dict[Position, Route]] = {}
+    for scope in chapters:
+        cid = scope['id']
+        if scope.get('status') != Status.RESOLVED:
+            scope['main_opening'] = None
+            continue
+        ch_eval = evaluators(cid)
+        if id(ch_eval) not in cached_routes:
+            cached_routes[id(ch_eval)] = ch_eval.routes(roots)
+        scope['main_opening'] = chapter_main_opening(
+            ch_eval,
+            saved_by_id[cid],
+            roots,
+            catalog,
+            exact,
+            entry_flows.get(cid, {}),
+            source_by_id.get(cid, {}).get('positions', {}),
+            root_routes=cached_routes[id(ch_eval)],
+        )
     analysis.require_source('opening analysis')
     return dict(
         color=saved['color'],
@@ -710,6 +835,9 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
             chapter_rule='Chapter reach is a share of the games that enter the chapter. Games already in an '
             'opening at entry, by their name flow there, count at the entry; the rest apply the reach rule '
             'from the chapter first-entry weights under the chapter comparison policy.',
+            main_opening_rule='Opening at the deepest prepared position visited by strictly more than half '
+            'of the games entering the chapter (pre-entry or post-entry) under its comparison policy, '
+            'skipping ECO parent-name regressions along that majority-flow chain.',
         ),
         validation=dict(
             saved_score_reproduced=True,
