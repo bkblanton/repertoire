@@ -357,3 +357,39 @@ def test_build_uses_eval_index_standalone_and_caches_unchanged_check(batch, monk
     second = run()
     assert {s['step']: s['status'] for s in second['steps']}['evals.import'] == 'reused'
     assert second['built'] == 0
+
+
+def test_parallel_build_matches_sequential_and_reuses_checkpoints(batch):
+    run, white, black, renders = batch
+    with pytest.raises(ValueError, match='workers'):
+        run(workers=0)
+
+    first = run(workers=2)
+    assert first['built'] == 21 and renders == [1]
+    data_dir = white.parent / 'data'
+    parallel_report = (white.parent / 'report.md').read_text(encoding='utf-8')
+    parallel_summary = (white.parent / 'summary.md').read_text(encoding='utf-8')
+
+    # Unchanged rerun reuses every checkpointed step without rebuilding.
+    reused = run(workers=2)
+    assert reused['built'] == 0 and reused['reused'] == 21 and renders == [1]
+
+    # Editing only Black rebuilds only Black + cross-color steps + render, leaving White untouched.
+    old_white = build.file_inputs(data_dir.glob('white*.json'))
+    black.write_text(black.read_text().replace('e4 e5', 'e4 {parallel comment} e5'))
+    incremental = run(workers=2)
+    assert incremental['reused'] == 9 and incremental['built'] == 12 and renders == [1, 1]
+    assert build.file_inputs(data_dir.glob('white*.json')) == old_white
+
+    # A forced sequential rebuild on the same inputs must produce the exact same Markdown reports.
+    import re
+
+    def normalize(text: str) -> str:
+        text = re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+00:00', '<ts>', text)
+        return re.sub(r'SHA-256: `[0-9a-f]{64}`', 'SHA-256: `<hash>`', text)
+
+    black.write_text(black.read_text().replace('e4 {parallel comment} e5', 'e4 e5'))
+    seq = run(workers=1, force=True)
+    assert seq['built'] == 21
+    assert normalize((white.parent / 'report.md').read_text(encoding='utf-8')) == normalize(parallel_report)
+    assert normalize((white.parent / 'summary.md').read_text(encoding='utf-8')) == normalize(parallel_summary)

@@ -29,7 +29,8 @@ _StatIdentity = tuple[str, int, int]  # (resolved_path, st_size, st_mtime_ns)
 class BuildSession:
     """In-memory caches for immutable inputs and just-written outputs within one offline build."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_cached_json_bytes: int | None = None) -> None:
+        self.max_cached_json_bytes = max_cached_json_bytes
         self.resolved: dict[str, str] = {}
         self.digests: dict[_StatIdentity, str] = {}
         self.json_values: dict[tuple[str, str], Any] = {}
@@ -95,7 +96,7 @@ class BuildSession:
         st = self.stat_file(resolved)
         if st is not None and st.st_size == len(raw):
             self.digests[(resolved, st.st_size, st.st_mtime_ns)] = digest
-            if cache_json:
+            if cache_json and (self.max_cached_json_bytes is None or len(raw) <= self.max_cached_json_bytes):
                 self.json_values[(resolved, digest)] = value
                 # Keep cached acyclic JSON trees out of cyclic GC scans during the build.
                 gc.freeze()
@@ -115,7 +116,7 @@ class BuildSession:
         digest = hashlib.sha256(raw).hexdigest()
         self.digests[identity] = digest
         value = orjson.loads(raw)
-        if not consume:
+        if not consume and (self.max_cached_json_bytes is None or len(raw) <= self.max_cached_json_bytes):
             self.json_values[(resolved, digest)] = value
             gc.freeze()
         return value, digest
@@ -128,10 +129,17 @@ def current_session() -> BuildSession | None:
     return _current.get()
 
 
+def activate_worker_session(*, max_cached_json_bytes: int | None = None) -> BuildSession:
+    """Install a persistent build session for a worker process."""
+    session = BuildSession(max_cached_json_bytes=max_cached_json_bytes)
+    _current.set(session)
+    return session
+
+
 @contextmanager
-def build_session() -> Iterator[BuildSession]:
+def build_session(*, max_cached_json_bytes: int | None = None) -> Iterator[BuildSession]:
     """Activate a fresh in-process build session for the duration of a batch build."""
-    session = BuildSession()
+    session = BuildSession(max_cached_json_bytes=max_cached_json_bytes)
     token = _current.set(session)
     try:
         yield session
