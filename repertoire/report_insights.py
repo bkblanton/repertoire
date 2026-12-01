@@ -368,6 +368,8 @@ def add_recursive_spreads(
     profiles['{}'].append('overall')
     for chapter in saved['chapters']:
         profiles[json.dumps(chapter.get('policy_overrides', {}), sort_keys=True)].append(chapter['id'])
+    overall_position_spreads: dict[Position, JsonObject] = {}
+    overall_moves: dict[str, JsonObject] = insights.get('overall', {}).get('moves', {})
     for identity, scopes in profiles.items():
         evaluator = Evaluator(
             graph,
@@ -382,6 +384,7 @@ def add_recursive_spreads(
         position_values = recursive_spread(evaluator)
         for sid in scopes:
             scope = insights[sid]
+            inherits = identity == '{}' and sid != 'overall'
             scope_starts = {k: p for k, p in preparations[sid]['starts'].items() if p > 0}
             result = spread_mixture(
                 [(p, position_values[k]) for k, p in evaluator.entry_nodes(scope_starts).items()],
@@ -403,39 +406,51 @@ def add_recursive_spreads(
                 if mass > 0 and position_of(k) != k:
                     occurrences[position_of(k)].append(k)
             for row in characters[sid].get('positions', []):
-                nodes = [k for k in [row['position'], *occurrences[row['position']]] if reach.get(k, 0) > 0]
+                pos = row['position']
+                nodes = [k for k in [pos, *occurrences[pos]] if reach.get(k, 0) > 0]
                 metric: JsonObject | None
                 if len(nodes) > 1:
                     mass = sum(reach[k] for k in nodes)
                     metric = spread_mixture([(reach[k] / mass, position_values[k]) for k in nodes])
                 else:
-                    metric = position_values.get(nodes[0] if nodes else row['position'])
+                    metric = position_values.get(nodes[0] if nodes else pos)
                 if metric is None:
                     metric = stopping_spread(row['outcomes'])
                 assert_outcomes(metric, row['outcomes'])
-                positions[row['position']] = metric
+                if not inherits or overall_position_spreads.get(pos) != metric:
+                    positions[pos] = metric
             scope['position_spreads'] = positions
+            if sid == 'overall':
+                overall_position_spreads = positions
             chapter_rows = openings_by_chapter.get(sid, [])
             if chapter_rows:
                 scope['opening_spreads'] = {
                     row['id']: opening_spread(row, row['origins'], position_values, color) for row in chapter_rows
                 }
+            # Only store explicit move_spread / reference_spread when the bundle cannot derive them from
+            # `position_spreads` + stopping counts (e.g. repetition-loop history nodes or 0-reach targets).
             for row in moves[sid].get('all_signed_rows', []):
-                after = (
-                    position_values[target]
-                    if (target := target_node(row)) is not None
-                    else stopping_counts([0, 0, 0], color, row['move_score'])
-                    if row['prepared']
-                    else stopping_counts(
-                        row['counts_white_draw_black'],
-                        color,
-                        row['move_score'] if row.get('score_basis') == 'terminal result' else None,
-                    )
+                rid = row['id']
+                src_node = row_node(row)
+                dst_node = target_node(row)
+                pos = row['position']
+                target = row.get('target')
+                has_pos = pos in positions or (inherits and pos in overall_position_spreads)
+                has_target = target is not None and (
+                    target in positions or (inherits and target in overall_position_spreads)
                 )
-                scope['moves'][row['id']].update(
-                    move_spread=after,
-                    reference_spread=position_values[row_node(row)] if row['kind'] == 'opponent' else None,
-                )
+                needs_ref = row['kind'] == 'opponent' and (src_node != pos or not has_pos)
+                needs_move = row['prepared'] and dst_node is not None and (dst_node != target or not has_target)
+                if not needs_ref and not needs_move:
+                    continue
+                move_entry = scope['moves'].get(rid)
+                if move_entry is None:
+                    move_entry = dict(overall_moves[rid]) if inherits and rid in overall_moves else {}
+                    scope['moves'][rid] = move_entry
+                if needs_move and dst_node is not None:
+                    move_entry['move_spread'] = position_values[dst_node]
+                if needs_ref:
+                    move_entry['reference_spread'] = position_values[src_node]
         if identity == '{}':
             opening_spreads: dict[str, JsonObject] = {}
             for row in supporting['openings']['openings']:
@@ -552,9 +567,14 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
             dict(selected_policy(manifest), **json.loads(identity)),
             roots=manifest['root_weights'],
         )
+        overall_moves = results.get('overall', {}).get('moves', {})
         for scope in group:
-            if scope['id'] != 'overall':
-                chapter = chapters[scope['id']]
+            sid = scope['id']
+            inherits = identity == '{}' and sid != 'overall'
+            if inherits:
+                results[sid]['inherits_from'] = 'overall'
+            if sid != 'overall':
+                chapter = chapters[sid]
                 entries = [e['position'] for e in chapter['entries']]
                 flows = name_flow(evaluator, manifest['root_weights'], exact, stop_at=entries, only_reaching=True)
                 entry_sources: dict[Position, list[JsonObject]] = {}
@@ -567,8 +587,11 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
                             for name, p in sorted(weights.items(), key=lambda item: (-item[1], item[0] or ''))
                             if p > 0
                         ]
-                results[scope['id']]['entry_opening_sources'] = entry_sources
+                results[sid]['entry_opening_sources'] = entry_sources
             for row in scope['moves'].get('all_signed_rows', []):
+                rid = row['id']
+                if inherits and row['kind'] == 'opponent' and rid in overall_moves:
+                    continue
                 k, move = row_node(row), row['move']
                 j = branches[k][move]
                 if row['kind'] == 'own':
@@ -586,7 +609,9 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
                         database_move_gain_interval_pp=None if parts is None else parts['database_gain'],
                         continuation_gain_interval_pp=None if parts is None else parts['continuation_gain'],
                     )
-                results[scope['id']]['moves'][row['id']] = entry
+                if inherits and overall_moves.get(rid) == entry:
+                    continue
+                results[sid]['moves'][rid] = entry
         del comparisons, model
     analysis.require_source('report insight analysis')
     result: JsonObject = dict(

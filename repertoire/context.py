@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import SCHEMA_VERSION
+from .attribution import write_bytes
 from .explorer import CacheMiss, Explorer
 from .graph import Graph, parse
 from .layout import data_json_bytes
@@ -20,6 +21,32 @@ from .schema import CompanionManifest, JsonObject, Position
 from .session import cached_file_sha256, read_json_and_sha256, record_written_json_bytes
 
 DEFAULT_CACHE = '.cache/explorer'
+
+
+def compact_companion(family: str, value: JsonObject) -> JsonObject:
+    """Return a compact on-disk representation of `family` without mutating `value`."""
+    if family == 'vulnerabilities':
+        from .vulnerabilities import compact
+
+        return compact(value)
+    if family == 'character':
+        from .character import compact
+
+        return compact(value)
+    if family == 'ratings':
+        from .ratings import compact
+
+        return compact(value)
+    return value
+
+
+def hydrate_companion(family: str, value: JsonObject) -> JsonObject:
+    """Restore in-memory references for a compacted companion loaded from disk."""
+    if family == 'vulnerabilities':
+        from .vulnerabilities import hydrate
+
+        return hydrate(value)
+    return value
 
 
 def selected_policy(manifest: JsonObject) -> dict[Position, str | Mapping[str, float]]:
@@ -56,7 +83,7 @@ class AnalysisContext:
             value, digest = read_json_and_sha256(self.path.with_suffix(f'.{family}.json'))
             if not self.matches(value):
                 raise ValueError(f'{family} belongs to a different score snapshot; regenerate it first')
-            self.companions[family], self.companion_hashes[family] = value, digest
+            self.companions[family], self.companion_hashes[family] = hydrate_companion(family, value), digest
         self.evidence, self.missing, self.provenance = {}, [], {}
         self._graph: Graph | None = None
 
@@ -171,9 +198,10 @@ class AnalysisContext:
 
 def write_companion(path: str | Path, family: str, value: JsonObject) -> None:
     target = Path(path).with_suffix(f'.{family}.json')
-    raw = data_json_bytes(value)
-    target.write_bytes(raw)
-    record_written_json_bytes(target, raw, value)
+    compacted = compact_companion(family, value)
+    raw = data_json_bytes(compacted)
+    write_bytes(target, raw)
+    record_written_json_bytes(target, raw, compacted)
 
 
 def stage_main(

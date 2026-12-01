@@ -404,6 +404,75 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
     return result
 
 
+def _compact_scope(scope: JsonObject) -> JsonObject:
+    rows = scope.get('all_signed_rows')
+    if not isinstance(rows, list):
+        return scope
+    by_obj = {id(row): i for i, row in enumerate(rows)}
+    by_id = {row['id']: i for i, row in enumerate(rows) if isinstance(row, dict) and 'id' in row}
+
+    def encode(items: list[Any]) -> list[Any]:
+        out: list[Any] = []
+        for item in items:
+            if isinstance(item, int):
+                out.append(item)
+            elif id(item) in by_obj:
+                out.append(by_obj[id(item)])
+            elif isinstance(item, dict) and item.get('id') in by_id:
+                out.append(by_id[item['id']])
+            else:
+                out.append(item)
+        return out
+
+    result = dict(scope)
+    if isinstance(scope.get('rankings'), dict):
+        result['rankings'] = {k: encode(v) for k, v in scope['rankings'].items()}
+    if isinstance(scope.get('strengths'), list):
+        result['strengths'] = encode(scope['strengths'])
+    if isinstance(scope.get('unresolved_rows'), list):
+        result['unresolved_rows'] = encode(scope['unresolved_rows'])
+    return result
+
+
+def compact(report: JsonObject) -> JsonObject:
+    """Replace duplicated ranking/strength/unresolved row copies with integer indices into `all_signed_rows`."""
+    result = dict(report)
+    if isinstance(report.get('overall'), dict):
+        result['overall'] = _compact_scope(report['overall'])
+    if isinstance(report.get('chapters'), list):
+        result['chapters'] = [_compact_scope(c) for c in report['chapters']]
+    return result
+
+
+def _hydrate_scope(scope: JsonObject) -> None:
+    rows = scope.get('all_signed_rows')
+    if not isinstance(rows, list):
+        return
+
+    def decode(items: list[Any]) -> list[Any]:
+        if items and isinstance(items[0], int):
+            return [rows[i] if isinstance(i, int) else i for i in items]
+        return items
+
+    if isinstance(scope.get('rankings'), dict):
+        scope['rankings'] = {k: decode(v) for k, v in scope['rankings'].items()}
+    if isinstance(scope.get('strengths'), list):
+        scope['strengths'] = decode(scope['strengths'])
+    if isinstance(scope.get('unresolved_rows'), list):
+        scope['unresolved_rows'] = decode(scope['unresolved_rows'])
+
+
+def hydrate(report: JsonObject) -> JsonObject:
+    """Restore shared row references from compact index-encoded rankings, strengths, and unresolved_rows."""
+    if isinstance(report.get('overall'), dict):
+        _hydrate_scope(report['overall'])
+    if isinstance(report.get('chapters'), list):
+        for chapter in report['chapters']:
+            if isinstance(chapter, dict):
+                _hydrate_scope(chapter)
+    return report
+
+
 def main() -> None:
     stage_main('vulnerabilities', analyze, __doc__)
 

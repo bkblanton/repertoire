@@ -6,10 +6,12 @@ from typing import Literal, NotRequired, TypedDict
 
 from .. import SCHEMA_VERSION
 from ..chapter_order import apply_order, saved_chapter_order
+from ..context import hydrate_companion
 from ..schema import JsonObject
 from ..session import cached_file_sha256, read_json_and_sha256
 from ..sharpness import stopping_wdl
 from ..sharpness import summarize as summarize_outcomes
+from ..spread import stopping_counts
 
 Family = Literal['vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine', 'coverage']
 FAMILIES: tuple[Family, ...] = (
@@ -136,7 +138,7 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
                         if reason and strict:
                             raise ValueError(f'{companion}: {reason}; regenerate the {family} analysis')
                     if reason is None:
-                        bundle[family] = data
+                        bundle[family] = hydrate_companion(family, data)
             if reason:
                 bundle['unavailable'][family] = reason
         if require_complete and bundle['unavailable']:
@@ -145,6 +147,13 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
         report['chapter_order'] = order_mode
         if ordered_ids:
             report['chapters'] = apply_order(report['chapters'], ordered_ids, lambda c: c['id'])
+        if 'character' in bundle and 'preparation' in bundle:
+            prep_scopes = scope_by_id(bundle.get('preparation'))
+            for char_scope in bundle['character'].get('scopes', []):
+                if 'stopping_outcomes' not in char_scope:
+                    prep_scope = prep_scopes.get(char_scope.get('id', ''))
+                    if prep_scope is not None and 'stops' in prep_scope:
+                        char_scope['stopping_outcomes'] = prep_scope['stops']
         if 'ratings' in bundle:
             from ..ratings import attach
 
@@ -259,16 +268,27 @@ def attach_outcomes(bundle: Bundle) -> None:
 def attach_insights(bundle: Bundle) -> None:
     insights = scope_by_id(bundle.get('insights'))
     characters = scope_by_id(bundle.get('character'))
-    bundle['report']['overall']['branch_score_spread'] = insights.get('overall', {}).get('branch_score_spread')
+    overall_insights = insights.get('overall', {})
+    overall_spreads = overall_insights.get('position_spreads', {})
+    overall_moves = overall_insights.get('moves', {})
+    color = bundle['report']['color'] == 'white'
+    bundle['report']['overall']['branch_score_spread'] = overall_insights.get('branch_score_spread')
     for chapter in bundle['report']['chapters']:
         chapter['score']['branch_score_spread'] = insights.get(chapter['id'], {}).get('branch_score_spread')
         chapter['entry_opening_sources'] = insights.get(chapter['id'], {}).get('entry_opening_sources', {})
     for sid, scope in characters.items():
         if sid in insights:
-            scope['gap_priorities'] = insights[sid]['gaps']
-            scope['branch_score_spread'] = insights[sid]['branch_score_spread']
+            scope_ins = insights[sid]
+            scope['gap_priorities'] = scope_ins['gaps']
+            scope['branch_score_spread'] = scope_ins['branch_score_spread']
+            scope_spreads = scope_ins.get('position_spreads', {})
+            inherits = scope_ins.get('inherits_from') == 'overall'
             for row in scope.get('positions', []):
-                row['branch_score_spread'] = insights[sid].get('position_spreads', {}).get(row['position'])
+                pos = row['position']
+                spread = scope_spreads.get(pos)
+                if spread is None and inherits:
+                    spread = overall_spreads.get(pos)
+                row['branch_score_spread'] = spread
     for row in bundle.get('openings', {}).get('openings', []):
         added = bundle.get('insights', {}).get('opening_spreads', {}).get(row['id'], {})
         row['branch_score_spread'] = added.get('branch_score_spread')
@@ -278,18 +298,72 @@ def attach_insights(bundle: Bundle) -> None:
         spreads = insights.get(scope['id'], {}).get('opening_spreads', {})
         for row in scope['openings']:
             row['branch_score_spread'] = spreads.get(row['id'])
+    stop_spread_cache: dict[tuple[int, int, int, float | None], JsonObject] = {}
     for scope in [
         bundle.get('vulnerabilities', {}).get('overall', {}),
         *bundle.get('vulnerabilities', {}).get('chapters', []),
     ]:
-        added = insights.get(scope.get('id', 'overall'), {}).get('moves', {})
+        sid = scope.get('id', 'overall')
+        scope_ins = insights.get(sid, {})
+        added = scope_ins.get('moves', {})
+        scope_spreads = scope_ins.get('position_spreads', {})
+        inherits = scope_ins.get('inherits_from') == 'overall'
+        has_spreads = bool(scope_spreads) or (inherits and bool(overall_spreads))
         rows = list(scope.get('all_signed_rows', [])) + list(scope.get('strengths', []))
         for values in scope.get('rankings', {}).values():
             rows.extend(values)
+        seen: set[int] = set()
         for row in rows:
-            row.update(added.get(row['id'], {}))
+            row_id = id(row)
+            if row_id in seen:
+                continue
+            seen.add(row_id)
+            move_entry = added.get(row['id'])
+            if move_entry is None and inherits:
+                move_entry = overall_moves.get(row['id'])
+            if move_entry:
+                row.update(move_entry)
+            if has_spreads:
+                if 'reference_spread' not in row:
+                    if row['kind'] == 'opponent':
+                        pos = row['position']
+                        ref = scope_spreads.get(pos)
+                        if ref is None and inherits:
+                            ref = overall_spreads.get(pos)
+                        row['reference_spread'] = ref
+                    else:
+                        row['reference_spread'] = None
+                if 'move_spread' not in row:
+                    if row['prepared']:
+                        target = row.get('target')
+                        if target is not None:
+                            ms = scope_spreads.get(target)
+                            if ms is None and inherits:
+                                ms = overall_spreads.get(target)
+                            row['move_spread'] = ms
+                        else:
+                            fixed_rep = row.get('move_score')
+                            key = (0, 0, 0, fixed_rep)
+                            ms = stop_spread_cache.get(key)
+                            if ms is None:
+                                ms = stopping_counts([0, 0, 0], color, fixed_rep)
+                                stop_spread_cache[key] = ms
+                            row['move_spread'] = ms
+                    else:
+                        fixed = row.get('move_score') if row.get('score_basis') == 'terminal result' else None
+                        c = row['counts_white_draw_black']
+                        key = (c[0], c[1], c[2], fixed)
+                        ms = stop_spread_cache.get(key)
+                        if ms is None:
+                            ms = stopping_counts(c, color, fixed)
+                            stop_spread_cache[key] = ms
+                        row['move_spread'] = ms
         for row in scope.get('transpositions', {}).get('prepared', []):
-            row.update(added.get(row['id'], {}))
+            move_entry = added.get(row['id'])
+            if move_entry is None and inherits:
+                move_entry = overall_moves.get(row['id'])
+            if move_entry:
+                row.update(move_entry)
 
 
 def attach_engine(bundle: Bundle) -> None:

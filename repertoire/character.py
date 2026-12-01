@@ -448,7 +448,6 @@ def position_reach_rows(
                 database_score=database_score,
                 games=sum(sample),
                 counts_white_draw_black=sample,
-                outcomes=summarize_outcomes(local_wdl),
             )
             row['unprepared_origins'].append(origins[k, cast(str, move)])
     for row in rows.values():
@@ -589,6 +588,17 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, games: Sequence
         ),
     )
     return enrich(result, graph)
+
+
+def compact(report: JsonObject) -> JsonObject:
+    """Drop `stopping_outcomes` when writing to disk; `preparation.json` already stores identical `stops`."""
+    scopes = report.get('scopes')
+    if not isinstance(scopes, list):
+        return report
+    return dict(
+        report,
+        scopes=[{k: v for k, v in scope.items() if k != 'stopping_outcomes'} for scope in scopes],
+    )
 
 
 def main() -> None:

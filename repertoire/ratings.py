@@ -505,18 +505,115 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
     )
 
 
+def _compact_position_entry(fields: JsonObject) -> JsonObject:
+    if 'continuation' in fields and fields['continuation'] == fields.get('local'):
+        return dict(local=fields['local'], same_continuation=True)
+    return fields
+
+
+def compact(report: JsonObject) -> JsonObject:
+    """Deduplicate chapter rating tables against `overall`, deviation stops against `moves`, and identical
+    continuations."""
+    scopes = report.get('scopes')
+    if not isinstance(scopes, list) or not scopes:
+        return report
+    overall = next((s for s in scopes if s.get('id') == 'overall'), None)
+    if overall is None:
+        return report
+    overall_positions: Mapping[str, JsonObject] = overall.get('positions', {})
+    overall_moves: Mapping[str, JsonObject] = overall.get('moves', {})
+    overall_stops: Mapping[str, JsonObject] = overall.get('stops', {})
+
+    def compact_stops(
+        stops: Mapping[str, JsonObject], moves: Mapping[str, JsonObject], base_stops: Mapping[str, JsonObject] | None
+    ) -> dict[str, JsonObject]:
+        out: dict[str, JsonObject] = {}
+        for skey, val in stops.items():
+            if base_stops is not None and base_stops.get(skey) == val:
+                continue
+            if skey.endswith('|deviation'):
+                parent_move = skey[: -len('|deviation')]
+                effective_move = moves.get(parent_move)
+                if effective_move is None and base_stops is not None:
+                    effective_move = overall_moves.get(parent_move)
+                if effective_move == val:
+                    continue
+            out[skey] = val
+        return out
+
+    compact_scopes: list[JsonObject] = []
+    for scope in scopes:
+        if scope.get('id') == 'overall':
+            compact_scopes.append(
+                dict(
+                    scope,
+                    positions={k: _compact_position_entry(v) for k, v in overall_positions.items()},
+                    stops=compact_stops(overall_stops, overall_moves, None),
+                )
+            )
+            continue
+        if scope.get('status') != Status.AVAILABLE:
+            compact_scopes.append(scope)
+            continue
+        ch_moves = {k: v for k, v in scope.get('moves', {}).items() if overall_moves.get(k) != v}
+        ch_positions = {
+            k: _compact_position_entry(v)
+            for k, v in scope.get('positions', {}).items()
+            if overall_positions.get(k) != v
+        }
+        ch_stops = compact_stops(scope.get('stops', {}), ch_moves, overall_stops)
+        compact_scopes.append(
+            dict(
+                scope,
+                inherits_from='overall',
+                positions=ch_positions,
+                moves=ch_moves,
+                stops=ch_stops,
+            )
+        )
+    return dict(report, scopes=compact_scopes)
+
+
 def attach(bundle: 'Bundle') -> None:
     """Attach display-only contexts to loaded rows without rewriting analyses."""
     scopes = {s['id']: s for s in bundle['ratings']['scopes']}
+    overall = scopes.get('overall', {})
+    overall_positions: Mapping[str, JsonObject] = overall.get('positions', {})
+    overall_moves: Mapping[str, JsonObject] = overall.get('moves', {})
+    overall_stops: Mapping[str, JsonObject] = overall.get('stops', {})
 
     def position(row: JsonObject, scope: JsonObject, field: str = 'position') -> None:
-        row['opponent_rating'] = scope.get('positions', {}).get(row.get(field), {}).get('local')
+        key = row.get(field)
+        if not isinstance(key, str):
+            row['opponent_rating'] = None
+            return
+        entry = scope.get('positions', {}).get(key)
+        if entry is None and scope.get('inherits_from') == 'overall':
+            entry = overall_positions.get(key)
+        row['opponent_rating'] = entry.get('local') if entry else None
+
+    def move_rating(scope: JsonObject, move_id: str) -> JsonObject | None:
+        entry = scope.get('moves', {}).get(move_id)
+        if entry is None and scope.get('inherits_from') == 'overall':
+            entry = overall_moves.get(move_id)
+        return entry
 
     def stops(row: JsonObject, scope: JsonObject) -> None:
         identity = dict(row)
         if identity.get('type') in ('leaf', 'terminal'):
             identity['type'] = 'theory_leaf'
-        row['opponent_rating'] = scope.get('stops', {}).get(stop_key(identity))
+        skey = stop_key(identity)
+        entry = scope.get('stops', {}).get(skey)
+        if entry is None and scope.get('inherits_from') == 'overall':
+            entry = overall_stops.get(skey)
+        if (
+            entry is None
+            and identity.get('type') == 'deviation'
+            and identity.get('parent_position')
+            and identity.get('move')
+        ):
+            entry = move_rating(scope, f"{identity['parent_position']}|{identity['move']}")
+        row['opponent_rating'] = entry
 
     family: Family
     for family in ('character', 'preparation', 'vulnerabilities'):
@@ -537,7 +634,7 @@ def attach(bundle: 'Bundle') -> None:
                 for row in item.get('predictability', {}).get('positions', []):
                     position(row, scope)
                     for reply in row.get('replies', []):
-                        reply['opponent_rating'] = scope.get('moves', {}).get(row['position'] + '|' + reply['move'])
+                        reply['opponent_rating'] = move_rating(scope, row['position'] + '|' + reply['move'])
                 for profile in item.get('position_profiles', {}).values():
                     for rows in profile.get('distributions', {}).values():
                         for row in rows:
@@ -552,8 +649,13 @@ def attach(bundle: 'Bundle') -> None:
                 rows = list(item.get('all_signed_rows', [])) + list(item.get('strengths', []))
                 for more in item.get('rankings', {}).values():
                     rows.extend(more)
+                seen: set[int] = set()
                 for row in rows:
-                    row['opponent_rating'] = scope.get('moves', {}).get(row['position'] + '|' + row['move'])
+                    row_id = id(row)
+                    if row_id in seen:
+                        continue
+                    seen.add(row_id)
+                    row['opponent_rating'] = move_rating(scope, row['position'] + '|' + row['move'])
     for row in bundle['report']['events']:
         stops(row, scopes.get('overall', {}))
     for chapter in bundle['report']['chapters']:

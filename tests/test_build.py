@@ -386,6 +386,7 @@ def test_parallel_build_matches_sequential_and_reuses_checkpoints(batch):
 
     def normalize(text: str) -> str:
         text = re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+00:00', '<ts>', text)
+        text = re.sub(r'scored \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC', 'scored <ts>', text)
         return re.sub(r'SHA-256: `[0-9a-f]{64}`', 'SHA-256: `<hash>`', text)
 
     black.write_text(black.read_text().replace('e4 {parallel comment} e5', 'e4 e5'))
@@ -393,3 +394,15 @@ def test_parallel_build_matches_sequential_and_reuses_checkpoints(batch):
     assert seq['built'] == 21
     assert normalize((white.parent / 'report.md').read_text(encoding='utf-8')) == normalize(parallel_report)
     assert normalize((white.parent / 'summary.md').read_text(encoding='utf-8')) == normalize(parallel_summary)
+
+    # Verify companion JSON compaction on disk: index-encoded vulnerabilities, omitted character stopping_outcomes,
+    # and chapter inheritance in ratings and insights.
+    vuln = json.loads((data_dir / 'white.vulnerabilities.json').read_text(encoding='utf-8'))
+    for items in vuln['overall']['rankings'].values():
+        assert all(isinstance(i, int) for i in items)
+    char = json.loads((data_dir / 'white.character.json').read_text(encoding='utf-8'))
+    assert all('stopping_outcomes' not in scope for scope in char['scopes'])
+    rat = json.loads((data_dir / 'white.ratings.json').read_text(encoding='utf-8'))
+    assert any(scope.get('inherits_from') == 'overall' for scope in rat['scopes'] if scope['id'] != 'overall')
+    ins = json.loads((data_dir / 'white.insights.json').read_text(encoding='utf-8'))
+    assert any(scope.get('inherits_from') == 'overall' for scope in ins['scopes'] if scope['id'] != 'overall')

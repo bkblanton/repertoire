@@ -37,7 +37,7 @@ from . import (
 )
 from . import score as scoring
 from .attribution import write_bytes
-from .context import DEFAULT_CACHE
+from .context import DEFAULT_CACHE, write_companion
 from .explorer import add_token_option, apply_token_file, observe_cache
 from .layout import data_json_bytes, report_directory
 from .render import defer_report_outputs
@@ -110,7 +110,7 @@ def _execute_task(task: tuple[Any, ...]) -> Any:
         _, family, path_str, cache = task
         path = Path(path_str)
         value = MODULES[family].analyze(path, cache)
-        write_json(path.with_suffix(f'.{family}.json'), value)
+        write_companion(path, family, value)
         return None
     if kind == 'coverage':
         _, path_str, cache, goal, order, critical_cfg, keep_cfg, notations = task
@@ -806,7 +806,7 @@ def _build_offline(
 
                     def analyze(path: Path = path, family: str = family) -> None:
                         value = MODULES[family].analyze(path, cache)
-                        write_json(path.with_suffix(f'.{family}.json'), value)
+                        write_companion(path, family, value)
 
                     runner.step(
                         f'{path.stem}.{family}',
