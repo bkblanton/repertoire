@@ -12,6 +12,7 @@ import numpy as np
 
 from .report.format import score_cell, score_points
 from .schema import JsonObject, Position
+from .session import read_json_and_sha256
 from .stats import connected_groups, correlation, rank
 from .status import Status
 
@@ -114,8 +115,9 @@ def load_color(path: str | Path) -> JsonObject:
     paths = dict(
         score=path, ratings=path.with_suffix('.ratings.json'), vulnerabilities=path.with_suffix('.vulnerabilities.json')
     )
-    hashes = {name: digest(p) for name, p in paths.items()}
-    saved = {name: json.loads(p.read_bytes()) for name, p in paths.items()}
+    loaded = {name: read_json_and_sha256(p) for name, p in paths.items()}
+    hashes = {name: file_digest for name, (_, file_digest) in loaded.items()}
+    saved = {name: value for name, (value, _) in loaded.items()}
     score, ratings, vulnerabilities = (saved[k] for k in ('score', 'ratings', 'vulnerabilities'))
     m = score['manifest']
     source = Path(m['input_path'])

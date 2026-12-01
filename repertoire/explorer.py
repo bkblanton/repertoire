@@ -18,6 +18,7 @@ import httpx
 
 from .board_cache import children
 from .schema import JsonObject, Position
+from .session import current_session
 
 ENDPOINT = "https://explorer.lichess.org/lichess"
 USER_AGENT = "repertoire/0.1 (+https://github.com/bkblanton/repertoire)"
@@ -261,36 +262,64 @@ class Explorer:
             # A run stopped mid-write leaves a temporary file; the table itself was never cached.
             for leftover in self.cache.glob("*.tmp"):
                 leftover.unlink(missing_ok=True)
-        self.client = httpx.Client(headers=lichess_headers(token), timeout=45)
+        self.client: httpx.Client | None = None if offline else httpx.Client(headers=lichess_headers(token), timeout=45)
+        self._resolved_cache = str(self.cache.resolve())
+        self._filters_key = tuple(sorted(self.filters.items()))
         self.provenance: dict[Position, dict[str, str]] = {}
         self.last_request: float = 0
         # Shown with backoff messages, so a long rate-limit wait still says how far the run has got.
         self.note = ''
 
-    def locate(self, position: Position) -> tuple[dict[str, Any], dict[str, Any], str, Path]:
+    def _locate_resolved(self, position: Position) -> tuple[dict[str, Any], dict[str, Any], str, Path, str]:
+        session = current_session()
+        cache_key = (self._resolved_cache, self._filters_key, position)
+        if session is not None and cache_key in session.locate:
+            return session.locate[cache_key]
         query = dict(self.filters, fen=position + " 0 1", moves=len(children(position)), topGames=0, recentGames=0)
         identity = {"endpoint": ENDPOINT, "query": query}
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        return query, identity, digest, self.cache / (digest + ".json")
+        path = self.cache / (digest + ".json")
+        resolved = str(Path(self._resolved_cache) / (digest + ".json"))
+        result = (query, identity, digest, path, resolved)
+        if session is not None:
+            session.locate[cache_key] = result
+        return result
+
+    def locate(self, position: Position) -> tuple[dict[str, Any], dict[str, Any], str, Path]:
+        query, identity, digest, path, _ = self._locate_resolved(position)
+        return query, identity, digest, path
 
     def cached(self, position: Position) -> bool:
         """Whether `get` would be answered without a request."""
         return not self.refresh and self.locate(position)[3].exists()
 
     def get(self, position: Position) -> JsonObject:
-        query, identity, digest, path = self.locate(position)
+        query, identity, digest, path, resolved = self._locate_resolved(position)
         observer = _cache_observer.get()
         if observer is not None:
-            observer.add(path.resolve())
+            observer.add(Path(resolved))
+        session = current_session()
+        if session is not None and not self.refresh and resolved in session.explorer:
+            cached_identity, retrieved_at, data, _ = session.explorer[resolved]
+            if cached_identity != identity:
+                raise ValueError("Cache identity mismatch")
+            self.provenance[position] = {"cache_key": digest, "retrieved_at": retrieved_at}
+            return data
         if path.exists() and not self.refresh:
-            entry = json.loads(path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            entry = json.loads(raw)
             if entry["identity"] != identity:
                 raise ValueError("Cache identity mismatch")
-            validate(entry["data"], position)
+            residual = validate(entry["data"], position)
+            if session is not None:
+                session.record_bytes(resolved, raw)
+                session.explorer[resolved] = (entry["identity"], entry["retrieved_at"], entry["data"], residual)
+                session.residuals[(id(entry["data"]), position)] = residual
             self.provenance[position] = {"cache_key": digest, "retrieved_at": entry["retrieved_at"]}
             return entry["data"]
         if self.offline:
             raise CacheMiss(f"Offline cache miss: {position}")
+        assert self.client is not None
         backoff = Backoff("Explorer", self.patience, self.note)
         while True:
             time.sleep(max(0, self.delay - (time.monotonic() - self.last_request)))
@@ -310,13 +339,20 @@ class Explorer:
             if response.status_code != 200:
                 raise RuntimeError(f"Explorer HTTP {response.status_code}; response is not statistical evidence")
             data = response.json()
-            validate(data, position)
+            residual = validate(data, position)
             entry = {"identity": identity, "retrieved_at": datetime.now(UTC).isoformat(), "data": data}
+            raw = json.dumps(entry).encode("utf-8")
             temporary = path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(entry), encoding="utf-8")
+            temporary.write_bytes(raw)
             temporary.replace(path)
+            if session is not None:
+                session.forget([resolved])
+                session.record_bytes(resolved, raw)
+                session.explorer[resolved] = (entry["identity"], entry["retrieved_at"], data, residual)
+                session.residuals[(id(data), position)] = residual
             self.provenance[position] = {"cache_key": digest, "retrieved_at": entry["retrieved_at"]}
             return data
 
     def close(self) -> None:
-        self.client.close()
+        if self.client is not None:
+            self.client.close()

@@ -11,6 +11,7 @@ import chess.pgn
 from .board_cache import canonical as key
 from .board_cache import children, terminal_white, turn
 from .schema import JsonObject, Position
+from .session import current_session
 
 # node -> move -> (target, policy weight); the weight is None at opponent turns. After `unroll`, nodes inside
 # repetition loops also carry the loop history, and a target of None is a draw by threefold repetition.
@@ -63,6 +64,18 @@ def read_games(path: str | Path) -> list[chess.pgn.Game]:
 
 
 def parse(path: str | Path, exclusions: Collection[str] = ()) -> Graph:
+    session = current_session()
+    if session is not None:
+        resolved = session.resolve(path)
+        st = session.stat_file(resolved)
+        if st is not None:
+            cache_key = (resolved, st.st_size, st.st_mtime_ns, tuple(exclusions))
+            cached = session.graphs.get(cache_key)
+            if cached is not None:
+                return cached
+            graph = parse_games(read_games(resolved), exclusions)
+            session.graphs[cache_key] = graph
+            return graph
     return parse_games(read_games(path), exclusions)
 
 

@@ -6,7 +6,6 @@ repertoire graph, and writes a companion JSON whose manifest ties it to that exa
 
 import argparse
 import hashlib
-import json
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +17,7 @@ from .graph import Graph, parse
 from .layout import data_json
 from .model import Evidence
 from .schema import CompanionManifest, JsonObject, Position
+from .session import cached_file_sha256, read_json_and_sha256, record_written_json
 
 DEFAULT_CACHE = '.cache/explorer'
 
@@ -32,7 +32,7 @@ def sha256(data: bytes) -> str:
 
 
 def file_sha256(path: str | Path) -> str:
-    return sha256(Path(path).read_bytes())
+    return cached_file_sha256(path)
 
 
 class AnalysisContext:
@@ -46,20 +46,17 @@ class AnalysisContext:
 
     def __init__(self, path: str | Path, companions: Iterable[str] = ()) -> None:
         self.path = Path(path)
-        raw = self.path.read_bytes()
-        self.report_sha256 = sha256(raw)
-        self.saved: JsonObject = json.loads(raw)
+        self.saved, self.report_sha256 = read_json_and_sha256(self.path)
         self.manifest: JsonObject = self.saved['manifest']
         self.source = Path(self.manifest['input_path'])
         self.color = self.saved['color'] == 'white'
         self.require_source()
         self.companions, self.companion_hashes = {}, {}
         for family in companions:
-            data = self.path.with_suffix(f'.{family}.json').read_bytes()
-            value = json.loads(data)
+            value, digest = read_json_and_sha256(self.path.with_suffix(f'.{family}.json'))
             if not self.matches(value):
                 raise ValueError(f'{family} belongs to a different score snapshot; regenerate it first')
-            self.companions[family], self.companion_hashes[family] = value, sha256(data)
+            self.companions[family], self.companion_hashes[family] = value, digest
         self.evidence, self.missing, self.provenance = {}, [], {}
         self._graph: Graph | None = None
 
@@ -173,7 +170,10 @@ class AnalysisContext:
 
 
 def write_companion(path: str | Path, family: str, value: JsonObject) -> None:
-    Path(path).with_suffix(f'.{family}.json').write_text(data_json(value), encoding='utf-8')
+    target = Path(path).with_suffix(f'.{family}.json')
+    text = data_json(value)
+    target.write_text(text, encoding='utf-8')
+    record_written_json(target, text, value)
 
 
 def stage_main(

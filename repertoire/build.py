@@ -4,6 +4,8 @@ reusing verified unchanged analyses."""
 import argparse
 import hashlib
 import json
+import os
+import stat as stat_mod
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -39,6 +41,7 @@ from .layout import data_json, report_directory
 from .render import defer_report_outputs
 from .report.generate import generate, page_names
 from .schema import JsonObject
+from .session import build_session, current_session, read_json_and_sha256, record_written_json
 
 # Comparisons never affect the repertoire's own analyses; only their own step depends on this code.
 COMPARISON_CODE = ('compare.py', 'alternatives.py')
@@ -61,37 +64,67 @@ MODULES = dict(
 
 # File hashes for the current build run, keyed by path, size and modification time. One build
 # checks the same inputs and roughly a thousand cache files for every stage. Builder clears this at
-# the start of a run and forgets each stage's outputs after rewriting them, so a file replaced
+# the start of a run and forgets each stage's outputs before rewriting them, so a file replaced
 # within the clock's resolution is never mistaken for its previous version.
 _digests: dict[tuple[str, int, int], str] = {}
+_resolved: dict[str, str] = {}
+
+
+def _resolve(path: str | Path) -> str:
+    session = current_session()
+    if session is not None:
+        return session.resolve(path)
+    key = os.fspath(path)
+    resolved = _resolved.get(key)
+    if resolved is None:
+        resolved = str(Path(key).resolve())
+        _resolved[key] = resolved
+        _resolved[resolved] = resolved
+    return resolved
 
 
 def forget(paths: Iterable[str | Path]) -> None:
-    names = {str(Path(p).resolve()) for p in paths}
+    session = current_session()
+    if session is not None:
+        session.forget(paths)
+    names = {_resolve(p) for p in paths}
     for identity in [i for i in _digests if i[0] in names]:
         del _digests[identity]
 
 
-def digest(path: str | Path) -> str | None:
-    path = Path(path)
+def _digest_resolved(resolved: str) -> str | None:
+    session = current_session()
+    if session is not None:
+        return session.digest(resolved)
     try:
-        stat = path.stat()
+        st = os.stat(resolved)
     except FileNotFoundError:
         return None
-    if not path.is_file():
+    if not stat_mod.S_ISREG(st.st_mode):
         return None
-    identity = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    identity = (resolved, st.st_size, st.st_mtime_ns)
     if identity not in _digests:
-        _digests[identity] = hashlib.sha256(path.read_bytes()).hexdigest()
+        _digests[identity] = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
     return _digests[identity]
 
 
+def digest(path: str | Path) -> str | None:
+    return _digest_resolved(_resolve(path))
+
+
 def file_inputs(paths: Iterable[str | Path]) -> dict[str, str | None]:
-    return {str(Path(path).resolve()): digest(path) for path in paths}
+    result: dict[str, str | None] = {}
+    for path in paths:
+        resolved = _resolve(path)
+        result[resolved] = _digest_resolved(resolved)
+    return result
 
 
-def write_json(path: str | Path, value: Any) -> None:
-    write_text(path, data_json(value))
+def write_json(path: str | Path, value: Any, *, cache: bool = True) -> None:
+    text = data_json(value)
+    write_text(path, text)
+    if cache:
+        record_written_json(path, text, value)
 
 
 def code_inputs(presentation: bool = False) -> dict[str, str | None]:
@@ -130,6 +163,7 @@ class Builder:
         self.state.setdefault('steps', {})
         self.timings: list[JsonObject] = []
         _digests.clear()
+        _resolved.clear()
 
     def step(
         self,
@@ -153,20 +187,21 @@ class Builder:
             print(f'Reusing {name}', flush=True)
         else:
             print(f'Building {name}', flush=True)
-            # Drop the record before executing: a failed or interrupted write
-            # must not be trusted on a subsequent invocation.
-            self.state['steps'].pop(name, None)
-            write_json(self.path, self.state)
+            if name in self.state['steps']:
+                # Drop the record before executing: a failed or interrupted write
+                # must not be trusted on a subsequent invocation.
+                self.state['steps'].pop(name, None)
+                write_json(self.path, self.state, cache=False)
+            forget(outputs)
             with observe_cache() as watched:
                 action()
-            forget(outputs)
             if current != inputs():
                 raise ValueError(f'Inputs changed during {name}; rerun the batch')
             output_hashes = file_inputs(outputs)
             if not all(output_hashes.values()):
                 raise ValueError(f'{name} did not produce all required outputs')
             self.state['steps'][name] = dict(inputs=current, outputs=output_hashes, cache=file_inputs(sorted(watched)))
-            write_json(self.path, self.state)
+            write_json(self.path, self.state, cache=False)
             status = 'built'
         self.timings.append(dict(step=name, status=status, seconds=time.perf_counter() - started))
         print(f'{name}: {status} in {self.timings[-1]["seconds"]:.2f}s', flush=True)
@@ -195,6 +230,42 @@ def build(
         for entry in saved:
             compare.load_inputs(entry['sources'], entry['name'], export=True)
         fetch.fetch(pgns, configs, cache, extra=compare.registry_tables(saved, pgns, configs))
+    with build_session():
+        return _build_offline(
+            white_pgn,
+            black_pgn,
+            pgns,
+            configs,
+            saved,
+            white_config=white_config,
+            black_config=black_config,
+            directory=directory,
+            cache=cache,
+            offline=offline,
+            force=force,
+            import_evals=import_evals,
+            evals_export=evals_export,
+            started=started,
+        )
+
+
+def _build_offline(
+    white_pgn: str | Path,
+    black_pgn: str | Path,
+    pgns: dict[str, str | Path],
+    configs: dict[str, str | Path | None],
+    saved: list[JsonObject],
+    *,
+    white_config: str | Path | None,
+    black_config: str | Path | None,
+    directory: str | Path,
+    cache: str | Path,
+    offline: bool,
+    force: bool,
+    import_evals: bool,
+    evals_export: str | Path | None,
+    started: float,
+) -> JsonObject:
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     runner = Builder(directory / '.build-state.json', force)
@@ -262,7 +333,7 @@ def build(
                     seconds = time.perf_counter() - evals_started
                     updated_inputs = dict(evals_inputs, files=file_inputs([*paths, evals.STORE]))
                     runner.state['steps']['evals.import'] = dict(inputs=updated_inputs, outputs={}, cache={})
-                    write_json(runner.path, runner.state)
+                    write_json(runner.path, runner.state, cache=False)
                     runner.timings.append(dict(step='evals.import', status=sync['status'], seconds=seconds))
                     print(f'evals.import: {sync["status"]} in {seconds:.2f}s', flush=True)
         for family in FAMILIES:
@@ -377,7 +448,7 @@ def build(
         write_json(registry, {path.stem: path.name for path in paths})
 
     # Chapter and opening pages are outputs too, so a deleted page triggers a fresh render.
-    pages = [folder / name for path in paths for name in page_names(json.loads(path.read_text(encoding='utf-8')))]
+    pages = [folder / name for path in paths for name in page_names(read_json_and_sha256(path)[0])]
     runner.step(
         'render',
         lambda: dict(code=presentation_code, files=file_inputs(render_inputs), has_changes=include_changes),
@@ -413,7 +484,7 @@ def build(
         changes=change_status,
     )
     runner.state['last_run'] = result
-    write_json(runner.path, runner.state)
+    write_json(runner.path, runner.state, cache=False)
     print(f'Batch complete in {result["seconds"]:.2f}s: {result["built"]} built, {result["reused"]} reused', flush=True)
     return result
 
@@ -434,7 +505,7 @@ def compare_step(
 
     def inputs() -> JsonObject:
         files = [score, *compare.source_files(entry['sources'], name)]
-        saved_score = json.loads(score.read_text(encoding='utf-8')) if score.is_file() else {}
+        saved_score = read_json_and_sha256(score)[0] if score.is_file() else {}
         _, chapters = (
             chapter_order.saved_order_for_score(score, saved_score, digest(score) or '')
             if saved_score

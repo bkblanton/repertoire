@@ -69,6 +69,7 @@ from .schema import (
     ScoreSummary,
     StoppingEvent,
 )
+from .session import record_written_json
 from .status import Status
 from .transitions import chapter_transitions, hitting_bounds
 from .uncertainty import METHOD as UNCERTAINTY_METHOD
@@ -735,8 +736,11 @@ def analyze(args: argparse.Namespace) -> JsonObject | None:
         'Missing move distributions or first-entry weights remain unresolved with conditional bounds.'
     )
     enrich(report, graph)
-    output.with_suffix(".json").write_text(data_json(report), encoding="utf-8")
-    update_report_outputs(output.with_suffix(".json"))
+    score_path = output.with_suffix(".json")
+    score_text = data_json(report)
+    score_path.write_text(score_text, encoding="utf-8")
+    record_written_json(score_path, score_text, report)
+    update_report_outputs(score_path)
     return {"overall": report["overall"], "report": str((report_directory(output) / 'report.md').resolve())}
 
 

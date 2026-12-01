@@ -19,6 +19,7 @@ from .explorer import counts
 from .graph import resolve, topology
 from .model import empirical, prepare, score
 from .schema import JsonObject
+from .session import read_json_and_sha256
 from .stats import correlation, rank
 
 METRICS = ('reach_weighted_pearson', 'reach_weighted_spearman', 'slope_pp_per_move', 'pearson', 'spearman')
@@ -173,7 +174,7 @@ def analyze(paths: Iterable[str | Path], output: str | Path, cache: str | Path =
         provenance={},
     )
     for path in paths:
-        color = json.loads(Path(path).read_bytes())['color']
+        color = read_json_and_sha256(path)[0]['color']
         if color in result['results']:
             raise ValueError('Supply one saved score file per color')
         value = analyze_color(path, cache)

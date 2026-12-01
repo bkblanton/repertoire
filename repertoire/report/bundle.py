@@ -1,7 +1,5 @@
 """Load matching saved analyses for rendering, refusing companions from a different snapshot."""
 
-import hashlib
-import json
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
@@ -9,6 +7,7 @@ from typing import Literal, NotRequired, TypedDict
 from .. import SCHEMA_VERSION
 from ..chapter_order import apply_order, saved_chapter_order
 from ..schema import JsonObject
+from ..session import cached_file_sha256, read_json_and_sha256
 from ..sharpness import stopping_wdl
 from ..sharpness import summarize as summarize_outcomes
 
@@ -58,7 +57,7 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
     bundles, seen = [], set()
     for value in paths:
         path = Path(value)
-        report = json.loads(path.read_text(encoding='utf-8'))
+        report, digest = read_json_and_sha256(path, consume=True)
         color = report.get('color')
         if color not in ('white', 'black') or not all(
             k in report for k in ('overall', 'chapters', 'manifest', 'events')
@@ -69,18 +68,19 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
         if report['manifest'].get('schema_version') != SCHEMA_VERSION:
             raise ValueError(f'{path} was written by a different program version; rebuild it')
         seen.add(color)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
         manifest = report['manifest']
         source = Path(manifest['input_path'])
-        current = source.exists() and hashlib.sha256(source.read_bytes()).hexdigest() == manifest['input_sha256']
+        current = source.exists() and cached_file_sha256(source) == manifest['input_sha256']
         bundle: Bundle = dict(path=path, report=report, digest=digest, current_source=current, unavailable={})
+        companion_digests: dict[str, str] = {}
         for family in FAMILIES:
             companion = path.with_suffix(f'.{family}.json')
             reason: str | None = None
             if not companion.exists():
                 reason = 'not generated'
             else:
-                data = json.loads(companion.read_text(encoding='utf-8'))
+                data, companion_digest = read_json_and_sha256(companion, consume=True)
+                companion_digests[family] = companion_digest
                 m = data.get('manifest', {})
                 if data.get('color') != color or any(
                     m.get(key) != expected
@@ -100,12 +100,13 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
                 else:
                     if family == 'ratings':
                         for supporting, expected_hash in m.get('supporting_sha256', {}).items():
-                            supporting_path = path.with_suffix(f'.{supporting}.json')
-                            if (
-                                not supporting_path.exists()
-                                or hashlib.sha256(supporting_path.read_bytes()).hexdigest() != expected_hash
-                                or supporting not in bundle
-                            ):
+                            supporting_digest = companion_digests.get(supporting)
+                            if supporting_digest is None:
+                                supporting_path = path.with_suffix(f'.{supporting}.json')
+                                supporting_digest = (
+                                    cached_file_sha256(supporting_path) if supporting_path.exists() else None
+                                )
+                            if supporting_digest != expected_hash or supporting not in bundle:
                                 reason = 'supporting analysis changed since rating generation'
                                 if strict:
                                     raise ValueError(f'{companion}: {reason}; regenerate ratings before combining')
@@ -119,9 +120,17 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
                             reason = f'missing {family} provenance'
                         elif any(
                             name not in bundle
-                            or not path.with_suffix(f'.{name}.json').exists()
-                            or hashlib.sha256(path.with_suffix(f'.{name}.json').read_bytes()).hexdigest() != digest
-                            for name, digest in m['supporting_sha256'].items()
+                            or (
+                                companion_digests.get(name)
+                                if name in companion_digests
+                                else (
+                                    cached_file_sha256(path.with_suffix(f'.{name}.json'))
+                                    if path.with_suffix(f'.{name}.json').exists()
+                                    else None
+                                )
+                            )
+                            != expected_digest
+                            for name, expected_digest in m['supporting_sha256'].items()
                         ):
                             reason = f'supporting analysis changed since the {family} analysis'
                         if reason and strict:
@@ -161,7 +170,7 @@ def load_correlations(
         if require_complete:
             raise ValueError('Generate future preparation gain correlations before combining the reports')
         return None, 'not generated'
-    result = json.loads(path.read_text(encoding='utf-8'))
+    result, _ = read_json_and_sha256(path, consume=True)
     expected = {b['report']['color']: b for b in bundles}
     provenance = result.get('provenance', {})
     matches = result.get('schema_version') == SCHEMA_VERSION and set(result.get('results', {})) == set(expected)
@@ -173,7 +182,7 @@ def load_correlations(
         and p.get('sparse_threshold') == expected[c]['report']['manifest']['sparse_threshold']
         and expected[c]['path'].with_suffix('.vulnerabilities.json').exists()
         and p.get('vulnerabilities_sha256')
-        == hashlib.sha256(expected[c]['path'].with_suffix('.vulnerabilities.json').read_bytes()).hexdigest()
+        == cached_file_sha256(expected[c]['path'].with_suffix('.vulnerabilities.json'))
         for c, p in provenance.items()
     )
     if not matches:
@@ -189,7 +198,7 @@ def load_rating_correlations(bundles: Sequence[Bundle], strict: bool = True) -> 
     path = bundles[0]['path'].parent / 'opponent-rating-score-correlation.json'
     if not path.exists():
         return None, 'not generated'
-    result = json.loads(path.read_text(encoding='utf-8'))
+    result, _ = read_json_and_sha256(path, consume=True)
     expected = {b['report']['color']: b for b in bundles}
     matches = set(result.get('results', {})) == set(expected)
     for color, bundle in expected.items():
@@ -203,11 +212,7 @@ def load_rating_correlations(bundles: Sequence[Bundle], strict: bool = True) -> 
         )
         for family in ('ratings', 'vulnerabilities'):
             companion = bundle['path'].with_suffix(f'.{family}.json')
-            matches &= (
-                family in bundle
-                and companion.exists()
-                and hashes.get(family) == hashlib.sha256(companion.read_bytes()).hexdigest()
-            )
+            matches &= family in bundle and companion.exists() and hashes.get(family) == cached_file_sha256(companion)
     if not matches:
         if strict:
             raise ValueError(

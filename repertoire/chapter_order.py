@@ -21,6 +21,7 @@ from .evaluate import Route, Weights, best_routes, reaches
 from .graph import Graph, Transitions, resolve, topology
 from .model import Evidence, Model, Sampled, empirical, prepare
 from .schema import JsonObject, Position
+from .session import read_json_and_sha256
 
 CONFIG_KEY = 'chapter_order'
 DEFAULT_ORDER = 'study'
@@ -335,7 +336,7 @@ def saved_order_for_score(
     if not companion.is_file():
         return DEFAULT_ORDER, None
     try:
-        data = json.loads(companion.read_text(encoding='utf-8'))
+        data = read_json_and_sha256(companion)[0]
     except ValueError:
         return DEFAULT_ORDER, None
     manifest = data.get('manifest', {})

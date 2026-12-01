@@ -7,6 +7,7 @@ from .board_cache import children, owner_outcome, position_of, turn
 from .explorer import counts, validate
 from .graph import Graph
 from .schema import Position
+from .session import current_session
 
 
 @dataclass
@@ -61,7 +62,10 @@ def prepare_node(k: Position, selected: Selected, color: bool, evidence: Evidenc
     if position not in evidence:
         raise MissingEvidence(position)
     data = evidence[position]
-    residual = validate(data, position)
+    session = current_session()
+    residual = session.residuals.get((id(data), position)) if session is not None else None
+    if residual is None:
+        residual = validate(data, position)
     total = sum(counts(data))
     if turn(position) == color:
         return ModelNode("stop", [Branch(counts=counts(data), kind="theory_leaf")], total)

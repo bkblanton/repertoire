@@ -25,6 +25,7 @@ from .graph import chapter_ids, parse_games, read_games
 from .layout import data_json, report_directory
 from .schema import JsonObject, Position
 from .score import load_config
+from .session import read_json_and_sha256
 from .status import Status
 
 SNAPSHOT_VERSION = 1
@@ -133,7 +134,7 @@ def _load_matching_companion(score_path: Path, score: JsonObject, score_sha256: 
     if not companion.is_file():
         return None
     try:
-        data: JsonObject = json.loads(companion.read_text(encoding='utf-8'))
+        data: JsonObject = read_json_and_sha256(companion)[0]
     except ValueError:
         return None
     manifest = data.get('manifest', {})
@@ -154,9 +155,7 @@ def _scope_map(data: JsonObject | None, key: str = 'scopes') -> dict[str, JsonOb
 
 
 def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -> JsonObject:
-    raw_score = score_path.read_bytes()
-    score_sha256 = hashlib.sha256(raw_score).hexdigest()
-    score: JsonObject = json.loads(raw_score)
+    score, score_sha256 = read_json_and_sha256(score_path)
     manifest = score['manifest']
     if manifest.get('schema_version') != SCHEMA_VERSION:
         raise ValueError(f'{score_path} was written by a different program version')
@@ -456,7 +455,7 @@ def capture(
     colors: dict[str, JsonObject] = {}
     for score_path in score_paths:
         path = Path(score_path)
-        color = json.loads(path.read_text(encoding='utf-8'))['color']
+        color = read_json_and_sha256(path)[0]['color']
         cfg = configs.get(color)
         colors[color] = _capture_color(path, Path(pgns[color]), Path(cfg) if cfg else None)
     return dict(
