@@ -12,6 +12,7 @@ reply can be better for the opponent. These floors are kept apart from evaluated
 
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,17 @@ import chess.pgn
 
 from . import evals as store_module
 from .attribution import Attribution
-from .board_cache import canonical, children, move_text, san, turn
+from .board_cache import (
+    board_snapshot,
+    canonical,
+    child_position,
+    children,
+    has_multiple_legal_moves,
+    is_legal_uci,
+    move_text,
+    san,
+    turn,
+)
 from .context import DEFAULT_CACHE, AnalysisContext, stage_main
 from .evals import Evaluation, Store
 from .explorer import counts
@@ -100,7 +111,7 @@ def pv_first_move(position: Position, evaluation: Evaluation | None) -> str | No
     if not line:
         return None
     move = normalize_pv_uci(position, line.split()[0])
-    return move if move in children(position) else None
+    return move if is_legal_uci(position, move) else None
 
 
 def position_sharpness(
@@ -117,7 +128,6 @@ def position_sharpness(
     """
     if turn(position) != color:
         return None
-    legal = children(position)
     ev = evaluations.get(position)
     if ev and len(ev['pvs']) >= 2:
         by_move: dict[str, float] = {}
@@ -127,7 +137,7 @@ def position_sharpness(
                 continue
             move = normalize_pv_uci(position, line.split()[0])
             sc = pv_expected_score(pv, color)
-            if move in legal and sc is not None:
+            if sc is not None and is_legal_uci(position, move):
                 prev = by_move.get(move)
                 if prev is None or sc > prev:
                     by_move[move] = sc
@@ -144,6 +154,7 @@ def position_sharpness(
             )
     if not allow_children:
         return None
+    legal = children(position)
     scored: list[tuple[float, str]] = []
     for uci, child_pos in legal.items():
         cev = evaluations.get(child_pos)
@@ -171,7 +182,9 @@ def position_sharpness(
 
 def is_recapture(parent_pos: Position, opponent_move_uci: str, move_uci: str) -> bool:
     """Whether `move_uci` recaptures on the square the opponent just captured on."""
-    board = chess.Board(parent_pos + ' 0 1')
+    if len(opponent_move_uci) < 4 or len(move_uci) < 4 or opponent_move_uci[2:4] != move_uci[2:4]:
+        return False
+    board = board_snapshot(parent_pos)
     try:
         opp = chess.Move.from_uci(opponent_move_uci)
         move = chess.Move.from_uci(move_uci)
@@ -180,9 +193,10 @@ def is_recapture(parent_pos: Position, opponent_move_uci: str, move_uci: str) ->
     return board.is_capture(opp) and move.to_square == opp.to_square
 
 
+@lru_cache(maxsize=32768)
 def is_undefended_piece_capture(position: Position, move_uci: str) -> bool:
     """Whether `move_uci` captures an undefended non-pawn piece at `position`."""
-    board = chess.Board(position + ' 0 1')
+    board = board_snapshot(position)
     try:
         move = chess.Move.from_uci(move_uci)
     except ValueError:
@@ -264,7 +278,7 @@ def database_move_gain(
     mover = turn(position)
     if mover == repertoire_color:
         before_counts = position_counts(arrivals, evidence, position)
-        after_pos = children(position).get(uci)
+        after_pos = child_position(position, uci)
         after_counts = counts(evidence[after_pos]) if after_pos and after_pos in evidence else None
     else:
         table = evidence.get(position)
@@ -293,11 +307,11 @@ def move_evaluation_nag(
     *,
     incoming_moves: Iterable[tuple[Position, str]] = (),
     db_gain: tuple[float, float] | None = None,
+    strict_sharpness_cache: dict[tuple[Position, bool], JsonObject | None] | None = None,
 ) -> JsonObject:
     """Engine verdict and managed move-evaluation NAG (`!`, `!?`, `?!`, `?`, `??`) for `(position, uci)`."""
     mover = turn(position)
-    legal = children(position)
-    child = legal.get(uci)
+    child = child_position(position, uci)
     before_ev = evaluations.get(position)
     after_ev = evaluations.get(child) if child else None
     before = expected_score(before_ev, mover)
@@ -332,13 +346,17 @@ def move_evaluation_nag(
     cp_nag = JUDGEMENT_TO_NAG[cp_judged_as] if cp_judged_as is not None else None
     ev = evaluations[position]
     pv0 = pv_first_move(position, ev)
-    sh = strict_position_sharpness(position, mover, evaluations)
+    if strict_sharpness_cache is not None:
+        sh_key = (position, mover)
+        if sh_key not in strict_sharpness_cache:
+            strict_sharpness_cache[sh_key] = strict_position_sharpness(position, mover, evaluations)
+        sh = strict_sharpness_cache[sh_key]
+    else:
+        sh = strict_position_sharpness(position, mover, evaluations)
     incoming = list(incoming_moves)
     triv = bool(
         sh and incoming and all(is_trivial_recapture(pk, pm, sh['best_move'], sh['second_move']) for pk, pm in incoming)
     )
-    recap = bool(sh and incoming and all(is_recapture(pk, pm, sh['best_move']) for pk, pm in incoming))
-    undef_cap = bool(sh and is_undefended_piece_capture(position, sh['best_move']))
     db_gain_pp = None if db_gain is None else db_gain[0]
     db_gain_lcb_pp = None if db_gain is None else db_gain[1]
     interesting_eligible = bool(
@@ -354,16 +372,17 @@ def move_evaluation_nag(
             chess.pgn.NAG_SPECULATIVE_MOVE if interesting_eligible else JUDGEMENT_TO_NAG[judged_as]
         )
         sharpness_verified = True
-    elif len(legal) < 2:
+    elif not has_multiple_legal_moves(position):
         expected_nag = None
         sharpness_verified = True
     elif sh is not None:
         good_move_valid = bool(sh['best_move'] == uci and sh['gap_pp'] >= MIN_GOOD_MOVE_AUDIT_GAP_PP and not triv)
-        expected_nag = (
-            chess.pgn.NAG_GOOD_MOVE
-            if sh['best_move'] == uci and sh['gap_pp'] >= MIN_GOOD_MOVE_GAP_PP and not recap and not undef_cap
-            else None
-        )
+        if sh['best_move'] == uci and sh['gap_pp'] >= MIN_GOOD_MOVE_GAP_PP:
+            recap = bool(incoming and all(is_recapture(pk, pm, sh['best_move']) for pk, pm in incoming))
+            undef_cap = False if recap else is_undefended_piece_capture(position, sh['best_move'])
+            expected_nag = chess.pgn.NAG_GOOD_MOVE if not recap and not undef_cap else None
+        else:
+            expected_nag = None
         sharpness_verified = True
     else:
         expected_nag = None
@@ -500,28 +519,12 @@ def needs_child_evals(position: Position, evaluations: Mapping[Position, Evaluat
     ev = evaluations.get(position)
     if ev is None or len(ev['pvs']) < 2:
         return True
-    p0, p1 = ev['pvs'][0], ev['pvs'][1]
-    m0 = pv_first_move(
-        position,
-        {
-            'depth': ev['depth'],
-            'knodes': ev['knodes'],
-            'pvs': [p0],
-            'source': ev['source'],
-            'retrieved_at': ev['retrieved_at'],
-        },
-    )
-    m1 = pv_first_move(
-        position,
-        {
-            'depth': ev['depth'],
-            'knodes': ev['knodes'],
-            'pvs': [p1],
-            'source': ev['source'],
-            'retrieved_at': ev['retrieved_at'],
-        },
-    )
-    return not (m0 and m1 and m0 != m1)
+    l0, l1 = ev['pvs'][0].get('line', ''), ev['pvs'][1].get('line', '')
+    if not l0 or not l1:
+        return True
+    m0 = normalize_pv_uci(position, l0.split()[0])
+    m1 = normalize_pv_uci(position, l1.split()[0])
+    return m0 == m1 or not (is_legal_uci(position, m0) and is_legal_uci(position, m1))
 
 
 def _route_last_move(line_text: str) -> tuple[Position, str] | None:
@@ -574,8 +577,17 @@ def _scope_critical_audit(
     evidence: Evidence,
     attribution: Attribution,
     color: bool,
+    sharpness_cache: dict[tuple[Position, bool], JsonObject | None] | None = None,
 ) -> JsonObject:
     """Find unprepared opponent engine tests, sharp unprepared replies, and chapter endpoints before a cliff."""
+    cache = sharpness_cache if sharpness_cache is not None else {}
+
+    def cached_sharpness(pos: Position, allow_children: bool) -> JsonObject | None:
+        key = (pos, allow_children)
+        if key not in cache:
+            cache[key] = position_sharpness(pos, color, evaluations, allow_children=allow_children)
+        return cache[key]
+
     rows = vuln_scope.get('all_signed_rows', [])
     opp_by_parent: dict[Position, list[JsonObject]] = {}
     inaccurate_targets: set[Position] = set()
@@ -605,7 +617,7 @@ def _scope_critical_audit(
             continue
         rep_score = next((r['reference_score'] for r in opp_rows if r.get('reference_score') is not None), None)
         at_chapter_end = not any(r['prepared'] for r in opp_rows)
-        target = children(p).get(pv0)
+        target = child_position(p, pv0)
         if matched:
             move_reach = matched['branch_reach']
             db_score = matched['move_score']
@@ -626,11 +638,7 @@ def _scope_critical_audit(
             attr = attribution.position_or_move(p, pv0)
         eng_score = engine[p]
         is_refutation = p in inaccurate_targets
-        reply_sh = (
-            position_sharpness(target, color, evaluations, allow_children=move_reach >= audit_floor)
-            if target and target in evaluations
-            else None
-        )
+        reply_sh = cached_sharpness(target, move_reach >= audit_floor) if target and target in evaluations else None
         if reply_sh and is_trivial_recapture(p, pv0, reply_sh['best_move'], reply_sh['second_move']):
             reply_sh = None
         if rep_score is None:
@@ -701,7 +709,7 @@ def _scope_critical_audit(
         target = after_move(row)
         if target not in evaluations:
             continue
-        sh = position_sharpness(target, color, evaluations, allow_children=row['branch_reach'] >= audit_floor)
+        sh = cached_sharpness(target, row['branch_reach'] >= audit_floor)
         if sh and is_trivial_recapture(row['position'], row['move'], sh['best_move'], sh['second_move']):
             sh = None
         target_score = engine.get(target)
@@ -750,7 +758,7 @@ def _scope_critical_audit(
         pos = stop['position']
         if pos not in evaluations:
             continue
-        sh = position_sharpness(pos, color, evaluations, allow_children=True)
+        sh = cached_sharpness(pos, True)
         if not sh or sh['gap_pp'] < MIN_SHARPNESS_GAP_PP:
             continue
         last = _route_last_move(stop.get('line', ''))
@@ -884,6 +892,8 @@ def _scope_notations(
     arrivals: dict[Position, list[int]],
     color: bool,
     sparse_threshold: int,
+    strict_sharpness_cache: dict[tuple[Position, bool], JsonObject | None] | None = None,
+    db_gain_cache: dict[tuple[Position, str], tuple[float, float] | None] | None = None,
 ) -> JsonObject:
     """Missing and inaccurate move-evaluation notations (!, !?, ?!, ?, ??) in one scope, ordered by reach."""
     by_edge: dict[tuple[Position, str], JsonObject] = {}
@@ -908,8 +918,20 @@ def _scope_notations(
             incoming = ch_in.get((scope_id, pos, uci), ())
         if not occ:
             continue
-        gain = database_move_gain(pos, uci, evidence, arrivals, color, sparse_threshold)
-        verdict = move_evaluation_nag(pos, uci, evaluations, incoming_moves=incoming, db_gain=gain)
+        if db_gain_cache is not None:
+            if (pos, uci) not in db_gain_cache:
+                db_gain_cache[pos, uci] = database_move_gain(pos, uci, evidence, arrivals, color, sparse_threshold)
+            gain = db_gain_cache[pos, uci]
+        else:
+            gain = database_move_gain(pos, uci, evidence, arrivals, color, sparse_threshold)
+        verdict = move_evaluation_nag(
+            pos,
+            uci,
+            evaluations,
+            incoming_moves=incoming,
+            db_gain=gain,
+            strict_sharpness_cache=strict_sharpness_cache,
+        )
         if not verdict['evaluated']:
             continue
         evaluated += 1
@@ -995,6 +1017,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
     result: JsonObject = dict(color=analysis.saved['color'])
     # Looked up at call time, so tests can point every stage at their own store.
     store = Path(store_module.STORE if store is None else store)
+    all_move_rows = move_rows(vulnerabilities)
     base_wanted = wanted(vulnerabilities, preparation)
     evaluations: dict[Position, Evaluation] = {}
     lookahead_evals: dict[Position, Evaluation] = {}
@@ -1006,7 +1029,6 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
             extra_wanted: set[Position] = set()
             checked_parents: set[Position] = set()
             audit_floor = 1 / DEFAULT_AUDIT_GOAL
-            all_move_rows = move_rows(vulnerabilities)
             overall_rows = vulnerabilities['overall'].get('all_signed_rows', [])
             for row in all_move_rows:
                 if row['kind'] == 'own' or row.get('prepared'):
@@ -1034,7 +1056,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
                 if row['kind'] == 'opponent' and row['position'] in evaluations and row['parent_reach'] >= audit_floor:
                     pv0 = pv_first_move(row['position'], evaluations[row['position']])
                     if pv0:
-                        child_target = children(row['position']).get(pv0)
+                        child_target = child_position(row['position'], pv0)
                         if child_target and child_target not in evaluations:
                             extra_wanted.add(child_target)
             if extra_wanted - set(evaluations):
@@ -1049,7 +1071,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
                     ):
                         pv0 = pv_first_move(row['position'], evaluations[row['position']])
                         if pv0:
-                            child_target = children(row['position']).get(pv0)
+                            child_target = child_position(row['position'], pv0)
                             if (
                                 child_target
                                 and child_target in lookahead_evals
@@ -1076,7 +1098,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
                 row_scope_trans.setdefault(row['id'], []).append(t)
 
     moves: dict[str, JsonObject] = {}
-    for row in move_rows(vulnerabilities):
+    for row in all_move_rows:
         after_position = after_move(row)
         before, after = engine.get(row['position']), engine.get(after_position)
         change = None if before is None or after is None else 100 * (after - before)
@@ -1107,6 +1129,9 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
     sparse_threshold = analysis.sparse_threshold
     exclusions = analysis.manifest['configuration'].get('exclude', [])
     ch_nags, ch_in, all_nags, all_in = _recorded_move_nags(analysis.source, exclusions)
+    sharpness_cache: dict[tuple[Position, bool], JsonObject | None] = {}
+    strict_sharpness_cache: dict[tuple[Position, bool], JsonObject | None] = {}
+    db_gain_cache: dict[tuple[Position, str], tuple[float, float] | None] = {}
     result['scopes'] = [
         dict(
             id=scope['id'],
@@ -1122,6 +1147,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
                 evidence,
                 attribution,
                 color,
+                sharpness_cache=sharpness_cache,
             ),
             notations=_scope_notations(
                 scope['id'],
@@ -1135,6 +1161,8 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, store: str | Pa
                 arrivals,
                 color,
                 sparse_threshold,
+                strict_sharpness_cache=strict_sharpness_cache,
+                db_gain_cache=db_gain_cache,
             ),
         )
         for scope in preparation['scopes']

@@ -24,14 +24,36 @@ def position_of(node: str) -> Position:
     return node.partition('#')[0]
 
 
-@lru_cache(maxsize=65536)
-def terminal_white(position: Position) -> float | None:
-    board = chess.Board(position + ' 0 1')
-    if board.is_checkmate():
-        return float(board.turn != chess.WHITE)
-    if board.is_stalemate() or board.is_insufficient_material():
+@lru_cache(maxsize=32768)
+def _board(position: Position) -> chess.Board:
+    return chess.Board(position + ' 0 1')
+
+
+def board_snapshot(position: Position) -> chess.Board:
+    """A fresh mutable copy of `position`'s board, far cheaper than reparsing its FEN."""
+    return _board(position).copy(stack=False)
+
+
+def _terminal_white_board(board: chess.Board) -> float | None:
+    if not any(board.generate_legal_moves()):
+        return float(board.turn != chess.WHITE) if board.is_check() else 0.5
+    if board.is_insufficient_material():
         return 0.5
     return None
+
+
+_terminal_cache: dict[Position, float | None] = {}
+_TERMINAL_CACHE_LIMIT = 131072
+
+
+def terminal_white(position: Position) -> float | None:
+    if position in _terminal_cache:
+        return _terminal_cache[position]
+    outcome = _terminal_white_board(_board(position))
+    if len(_terminal_cache) >= _TERMINAL_CACHE_LIMIT:
+        _terminal_cache.clear()
+    _terminal_cache[position] = outcome
+    return outcome
 
 
 class Geometry(NamedTuple):
@@ -42,13 +64,24 @@ class Geometry(NamedTuple):
 
 @lru_cache(maxsize=16384)
 def geometry(position: Position) -> Geometry:
-    board = chess.Board(position + ' 0 1')
+    board = board_snapshot(position)
     moves = []
+    if len(_terminal_cache) >= _TERMINAL_CACHE_LIMIT:
+        _terminal_cache.clear()
     for move in board.legal_moves:
         board.push(move)
-        moves.append((move.uci(), canonical(board)))
+        child = canonical(board)
+        if child not in _terminal_cache:
+            _terminal_cache[child] = _terminal_white_board(board)
+        moves.append((move.uci(), child))
         board.pop()
-    return Geometry(board.turn, terminal_white(position), tuple(moves))
+    outcome = (
+        (float(board.turn != chess.WHITE) if board.is_check() else 0.5)
+        if not moves
+        else (0.5 if board.is_insufficient_material() else None)
+    )
+    _terminal_cache[position] = outcome
+    return Geometry(board.turn, outcome, tuple(moves))
 
 
 def owner_outcome(position: Position, color: bool) -> float | None:
@@ -82,9 +115,41 @@ def children(position: Position) -> dict[str, Position]:
     return dict(geometry(position).moves)
 
 
+@lru_cache(maxsize=65536)
+def is_legal_uci(position: Position, uci: str) -> bool:
+    """Whether `uci` is a legal standard-UCI move from `position`, without generating all children."""
+    try:
+        move = _board(position).parse_uci(uci)
+    except ValueError:
+        return False
+    return move.uci() == uci
+
+
+@lru_cache(maxsize=65536)
+def child_position(position: Position, uci: str) -> Position | None:
+    """Canonical position after legal standard-UCI `uci`, or None if illegal, without generating all children."""
+    board = _board(position)
+    try:
+        move = board.parse_uci(uci)
+    except ValueError:
+        return None
+    if move.uci() != uci:
+        return None
+    after = board.copy(stack=False)
+    after.push(move)
+    return canonical(after)
+
+
+@lru_cache(maxsize=32768)
+def has_multiple_legal_moves(position: Position) -> bool:
+    """Whether `position` has at least two legal moves, stopping as soon as the second is found."""
+    moves = _board(position).generate_legal_moves()
+    return next(moves, None) is not None and next(moves, None) is not None
+
+
 @cache
 def san(position: Position, uci: str) -> str:
-    return chess.Board(position + ' 0 1').san(chess.Move.from_uci(uci))
+    return board_snapshot(position).san(chess.Move.from_uci(uci))
 
 
 def move_text(position: Position, number: int, uci: str) -> str:

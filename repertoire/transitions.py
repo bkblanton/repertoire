@@ -48,18 +48,27 @@ def chapter_transitions(
 
     With `roots`, a source entry inside a repetition loop counts from the nodes games arrive at.
     """
+    chapter_list = list(chapters)
+    arrivals_by_source: dict[str, dict[Position, float]] = {}
+    for source in chapter_list:
+        score = source['score']
+        reach = score.get('entry_probability')
+        weights = score.get('first_entry_weights', {})
+        if reach is not None and reach > 0 and weights and all(w is not None for w in weights.values()):
+            arrivals = cast(dict[Position, float], weights)
+            if roots is not None:
+                arrivals = dict(entry_states(model, order, sampled, roots, arrivals))
+            arrivals_by_source[source['id']] = arrivals
     rows: list[JsonObject] = []
-    for target in chapters:
+    for target in chapter_list:
         cid = target['id']
         if not destinations[cid]:
             continue
         hits = hitting_bounds(model, order, sampled, set(destinations[cid]))
-        for source in chapters:
+        for source in chapter_list:
             if source['id'] == cid:
                 continue
-            score = source['score']
-            reach = score.get('entry_probability')
-            weights = score.get('first_entry_weights', {})
+            reach = source['score'].get('entry_probability')
             row: JsonObject = {
                 'source_id': source['id'],
                 'source_name': source['name'],
@@ -68,12 +77,10 @@ def chapter_transitions(
                 'conditional_probability': None,
                 'joint_probability': None,
             }
-            if reach is not None and reach > 0 and weights and all(w is not None for w in weights.values()):
-                arrivals = cast(dict[Position, float], weights)
-                if roots is not None:
-                    arrivals = dict(entry_states(model, order, sampled, roots, arrivals))
-                low = sum(w * hits[k][0] for k, w in arrivals.items())
-                high = sum(w * hits[k][1] for k, w in arrivals.items())
+            arrivals_opt = arrivals_by_source.get(source['id'])
+            if arrivals_opt is not None and reach is not None:
+                low = sum(w * hits[k][0] for k, w in arrivals_opt.items())
+                high = sum(w * hits[k][1] for k, w in arrivals_opt.items())
                 row['conditional_bounds'] = [low, high]
                 if high == low:
                     row.update(conditional_probability=low, joint_probability=reach * low, status=Status.RESOLVED)

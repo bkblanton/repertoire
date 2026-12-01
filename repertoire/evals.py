@@ -123,7 +123,23 @@ class Store:
         return Evaluation(depth=depth, knodes=knodes, pvs=json.loads(pvs), source=source, retrieved_at=retrieved_at)
 
     def read(self, positions: Iterable[Position]) -> dict[Position, Evaluation]:
-        return {k: e for k in positions if (e := self.get(k)) is not None}
+        keys = list(dict.fromkeys(positions))
+        if not keys:
+            return {}
+        found: dict[Position, Evaluation] = {}
+        chunk = 900
+        for i in range(0, len(keys), chunk):
+            batch = keys[i : i + chunk]
+            placeholders = ','.join('?' * len(batch))
+            for position, depth, knodes, pvs, source, retrieved_at in self.db.execute(
+                f'select position, depth, knodes, pvs, source, retrieved_at '
+                f'from evals where position in ({placeholders})',
+                batch,
+            ):
+                found[position] = Evaluation(
+                    depth=depth, knodes=knodes, pvs=json.loads(pvs), source=source, retrieved_at=retrieved_at
+                )
+        return {k: found[k] for k in keys if k in found}
 
     def positions(self) -> set[Position]:
         return {k for (k,) in self.db.execute('select position from evals')}

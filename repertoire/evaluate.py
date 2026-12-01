@@ -346,7 +346,8 @@ def entry_states(model: Model, order: list[Position], sampled: Sampled, roots: W
     first-arrival probability. Elsewhere, or where no root reaches it, a start is the position itself.
     `order` must include everything the roots reach.
     """
-    if all(position_of(k) == k for k in order):
+    loop_positions = {position_of(k) for k in order if '#' in k}
+    if not loop_positions or loop_positions.isdisjoint(starts):
         return starts
     mass = reaches(model, order, sampled, roots, stop_at=starts)
     arrivals: dict[Position, list[Position]] = {}
