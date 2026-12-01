@@ -55,7 +55,7 @@ from .graph import (
     resolve,
     topology,
 )
-from .layout import data_json, report_directory
+from .layout import data_json_bytes, report_directory
 from .ledger import events, starting_position_reference
 from .model import Evidence, Model, Sampled, empirical, prepare
 from .render import update_report_outputs
@@ -69,7 +69,7 @@ from .schema import (
     ScoreSummary,
     StoppingEvent,
 )
-from .session import record_written_json
+from .session import record_written_json_bytes
 from .status import Status
 from .transitions import chapter_transitions, hitting_bounds
 from .uncertainty import METHOD as UNCERTAINTY_METHOD
@@ -737,9 +737,9 @@ def analyze(args: argparse.Namespace) -> JsonObject | None:
     )
     enrich(report, graph)
     score_path = output.with_suffix(".json")
-    score_text = data_json(report)
-    score_path.write_text(score_text, encoding="utf-8")
-    record_written_json(score_path, score_text, report)
+    score_bytes = data_json_bytes(report)
+    score_path.write_bytes(score_bytes)
+    record_written_json_bytes(score_path, score_bytes, report)
     update_report_outputs(score_path)
     return {"overall": report["overall"], "report": str((report_directory(output) / 'report.md').resolve())}
 

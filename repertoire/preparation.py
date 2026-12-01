@@ -10,7 +10,7 @@ import chess
 import numpy as np
 
 from .attribution import enrich
-from .board_cache import children, fen_number, geometry, move_text, owner_outcome, position_of
+from .board_cache import child_position, children, fen_number, geometry, move_text, owner_outcome, position_of, turn
 from .context import DEFAULT_CACHE, AnalysisContext, stage_main
 from .evaluate import Route, Weights, best_routes, entry_states, reaches
 from .explorer import counts
@@ -245,24 +245,43 @@ class Evaluators:
 def chess_facts(graph: Graph, color: bool, evidence: Evidence) -> dict[Position, JsonObject]:
     result: dict[Position, JsonObject] = {}
     for k in graph.nodes:
-        facts = geometry(k)
-        targets = dict(facts.moves)
-        afters = {}
-        possible = {target for target in targets.values() if target in graph.nodes}
-        for row in evidence.get(k, {}).get('moves', []):
-            target = targets[row['uci']]
-            afters[row['uci']] = target, owner_outcome(target, color)
-        result[k] = dict(turn=facts.turn, outcome=owner_outcome(k, color), after=afters, possible_targets=possible)
+        side = turn(k)
+        if side != color:
+            facts = geometry(k)
+            targets = dict(facts.moves)
+            afters = {}
+            possible = {target for target in targets.values() if target in graph.nodes}
+            for row in evidence.get(k, {}).get('moves', []):
+                target = targets[row['uci']]
+                afters[row['uci']] = target, owner_outcome(target, color)
+            result[k] = dict(turn=side, outcome=owner_outcome(k, color), after=afters, possible_targets=possible)
+        else:
+            afters = {}
+            for row in evidence.get(k, {}).get('moves', []):
+                child = child_position(k, row['uci'])
+                if child is None:
+                    raise KeyError(row['uci'])
+                afters[row['uci']] = child, owner_outcome(child, color)
+            result[k] = dict(turn=side, outcome=owner_outcome(k, color), after=afters, possible_targets=set())
     return result
 
 
 def line_text(path: Sequence[str], fen: str = chess.STARTING_FEN) -> str:
-    board = chess.Board(fen)
+    if not path:
+        return '(PGN root)'
+    fields = fen.split()
+    white = fields[1] == 'w'
+    number = int(fields[5])
     result = []
     for san in path:
-        result.append(f'{board.fullmove_number}{"." if board.turn else "..."}{san}')
-        board.push_san(san)
-    return ' '.join(result) or '(PGN root)'
+        if white:
+            result.append(f'{number}.{san}')
+            white = False
+        else:
+            result.append(f'{number}...{san}')
+            white = True
+            number += 1
+    return ' '.join(result)
 
 
 def position_lines(graph: Graph) -> dict[Position, str]:

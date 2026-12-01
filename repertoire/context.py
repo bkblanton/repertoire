@@ -14,10 +14,10 @@ from typing import Any, cast
 from . import SCHEMA_VERSION
 from .explorer import CacheMiss, Explorer
 from .graph import Graph, parse
-from .layout import data_json
+from .layout import data_json_bytes
 from .model import Evidence
 from .schema import CompanionManifest, JsonObject, Position
-from .session import cached_file_sha256, read_json_and_sha256, record_written_json
+from .session import cached_file_sha256, read_json_and_sha256, record_written_json_bytes
 
 DEFAULT_CACHE = '.cache/explorer'
 
@@ -171,9 +171,9 @@ class AnalysisContext:
 
 def write_companion(path: str | Path, family: str, value: JsonObject) -> None:
     target = Path(path).with_suffix(f'.{family}.json')
-    text = data_json(value)
-    target.write_text(text, encoding='utf-8')
-    record_written_json(target, text, value)
+    raw = data_json_bytes(value)
+    target.write_bytes(raw)
+    record_written_json_bytes(target, raw, value)
 
 
 def stage_main(

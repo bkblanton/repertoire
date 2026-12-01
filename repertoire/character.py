@@ -135,26 +135,39 @@ def predictability_metrics(
     )
 
 
-def pawn_properties(board: chess.Board, color: bool) -> dict[str, bool]:
-    pawns = list(board.pieces(chess.PAWN, color))
-    files = {chess.square_file(s) for s in pawns}
-    isolated = [s for s in pawns if not ({chess.square_file(s) - 1, chess.square_file(s) + 1} & files)]
-    doubled = len(files) < len(pawns)
-    enemies = list(board.pieces(chess.PAWN, not color))
-    passed = [
-        s
-        for s in pawns
-        if not any(
-            abs(chess.square_file(e) - chess.square_file(s)) <= 1
-            and (chess.square_rank(e) - chess.square_rank(s)) * (1 if color else -1) > 0
-            for e in enemies
+def _pawn_properties_from_squares(own_pawns: list[int], enemy_pawns: list[int], color: bool) -> dict[str, bool]:
+    files = {s & 7 for s in own_pawns}
+    isolated = [s for s in own_pawns if ((s & 7) - 1) not in files and ((s & 7) + 1) not in files]
+    doubled = len(files) < len(own_pawns)
+    if color:
+        enemy_max = [-1] * 8
+        for e in enemy_pawns:
+            ef, er = e & 7, e >> 3
+            if er > enemy_max[ef]:
+                enemy_max[ef] = er
+        passed = any(
+            enemy_max[s & 7] <= (s >> 3)
+            and ((s & 7) == 0 or enemy_max[(s & 7) - 1] <= (s >> 3))
+            and ((s & 7) == 7 or enemy_max[(s & 7) + 1] <= (s >> 3))
+            for s in own_pawns
         )
-    ]
+    else:
+        enemy_min = [8] * 8
+        for e in enemy_pawns:
+            ef, er = e & 7, e >> 3
+            if er < enemy_min[ef]:
+                enemy_min[ef] = er
+        passed = any(
+            enemy_min[s & 7] >= (s >> 3)
+            and ((s & 7) == 0 or enemy_min[(s & 7) - 1] >= (s >> 3))
+            and ((s & 7) == 7 or enemy_min[(s & 7) + 1] >= (s >> 3))
+            for s in own_pawns
+        )
     return dict(
         isolated=bool(isolated),
         doubled=doubled,
-        passed=bool(passed),
-        isolated_d_pawn=any(chess.square_file(s) == 3 for s in isolated),
+        passed=passed,
+        isolated_d_pawn=any((s & 7) == 3 for s in isolated),
     )
 
 
@@ -167,58 +180,105 @@ def board_fingerprint(position: Position, color: bool) -> tuple[dict[str, str], 
 def _board_fingerprint(
     position: Position, color: bool
 ) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, bool], ...]]:
-    board = chess.Board(position + ' 0 1')
-    own, opponent = pawn_properties(board, color), pawn_properties(board, not color)
-    queens = (bool(board.pieces(chess.QUEEN, color)), bool(board.pieces(chess.QUEEN, not color)))
+    placement = position.split(' ', 1)[0]
+    wp: list[int] = []
+    bp: list[int] = []
+    wq = wr = wb = wn = 0
+    bq = br = bb = bn = 0
+    wk_file: int | None = None
+    bk_file: int | None = None
+    rank = 7
+    file = 0
+    for ch in placement:
+        if ch == '/':
+            rank -= 1
+            file = 0
+        elif '1' <= ch <= '8':
+            file += ord(ch) - 48
+        else:
+            if ch == 'P':
+                wp.append((rank << 3) | file)
+            elif ch == 'p':
+                bp.append((rank << 3) | file)
+            elif ch == 'N':
+                wn += 1
+            elif ch == 'n':
+                bn += 1
+            elif ch == 'B':
+                wb += 1
+            elif ch == 'b':
+                bb += 1
+            elif ch == 'R':
+                wr += 1
+            elif ch == 'r':
+                br += 1
+            elif ch == 'Q':
+                wq += 1
+            elif ch == 'q':
+                bq += 1
+            elif ch == 'K':
+                wk_file = file
+            elif ch == 'k':
+                bk_file = file
+            file += 1
+    wp.sort()
+    bp.sort()
+    own_pawns, opp_pawns = (wp, bp) if color else (bp, wp)
+    own = _pawn_properties_from_squares(own_pawns, opp_pawns, color)
+    opponent = _pawn_properties_from_squares(opp_pawns, own_pawns, not color)
+    own_q, opp_q = (wq > 0, bq > 0) if color else (bq > 0, wq > 0)
+    own_kf, opp_kf = (wk_file, bk_file) if color else (bk_file, wk_file)
 
-    def wing(c: bool) -> str:
-        square = board.king(c)
-        if square is None:
+    def wing(kf: int | None) -> str:
+        if kf is None:
             return 'missing'
-        file = chess.square_file(square)
-        return 'queenside' if file <= 2 else 'kingside' if file >= 5 else 'central'
+        return 'queenside' if kf <= 2 else 'kingside' if kf >= 5 else 'central'
 
-    wings = (wing(color), wing(not color))
+    w0, w1 = wing(own_kf), wing(opp_kf)
     king_relation = (
         'opposite wings'
-        if set(wings) == {'queenside', 'kingside'}
+        if (w0 == 'queenside' and w1 == 'kingside') or (w0 == 'kingside' and w1 == 'queenside')
         else 'same wing'
-        if wings[0] == wings[1] and wings[0] in ('queenside', 'kingside')
+        if w0 == w1 and w0 in ('queenside', 'kingside')
         else 'at least one central king'
     )
-
-    def skeleton(c: bool) -> str:
-        return ' '.join(chess.square_name(s) for s in sorted(board.pieces(chess.PAWN, c))) or 'none'
-
-    def material(c: bool) -> str:
-        return ' '.join(
-            f'{chess.piece_symbol(t).upper()}{len(board.pieces(t, c))}'
-            for t in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT, chess.PAWN)
-        )
-
-    categories = dict(
-        queens={
-            (True, True): 'both queens',
-            (True, False): 'own queen only',
-            (False, True): 'opponent queen only',
-            (False, False): 'no queens',
-        }[queens],
-        king_placement=king_relation,
-        total_pawns=str(len(board.pieces(chess.PAWN, True)) + len(board.pieces(chess.PAWN, False))),
-        total_rooks=str(len(board.pieces(chess.ROOK, True)) + len(board.pieces(chess.ROOK, False))),
-        material=f'Own {material(color)} / Opponent {material(not color)}',
-        pawn_structure=f'White: {skeleton(True)}; Black: {skeleton(False)}',
+    white_mat = f'Q{wq} R{wr} B{wb} N{wn} P{len(wp)}'
+    black_mat = f'Q{bq} R{br} B{bb} N{bn} P{len(bp)}'
+    own_mat, opp_mat = (white_mat, black_mat) if color else (black_mat, white_mat)
+    w_skel = ' '.join(chess.SQUARE_NAMES[s] for s in wp) or 'none'
+    b_skel = ' '.join(chess.SQUARE_NAMES[s] for s in bp) or 'none'
+    categories = (
+        (
+            'queens',
+            'both queens'
+            if own_q and opp_q
+            else 'own queen only'
+            if own_q
+            else 'opponent queen only'
+            if opp_q
+            else 'no queens',
+        ),
+        ('king_placement', king_relation),
+        ('total_pawns', str(len(wp) + len(bp))),
+        ('total_rooks', str(wr + br)),
+        ('material', f'Own {own_mat} / Opponent {opp_mat}'),
+        ('pawn_structure', f'White: {w_skel}; Black: {b_skel}'),
     )
-    features = {
-        f'{side}_{feature}': value
-        for side, props in [('own', own), ('opponent', opponent)]
-        for feature, value in props.items()
-    }
-    features.update(
-        own_bishop_pair=len(board.pieces(chess.BISHOP, color)) >= 2,
-        opponent_bishop_pair=len(board.pieces(chess.BISHOP, not color)) >= 2,
+    own_bp = wb >= 2 if color else bb >= 2
+    opp_bp = bb >= 2 if color else wb >= 2
+    features = (
+        ('own_isolated', own['isolated']),
+        ('own_doubled', own['doubled']),
+        ('own_passed', own['passed']),
+        ('own_isolated_d_pawn', own['isolated_d_pawn']),
+        ('opponent_isolated', opponent['isolated']),
+        ('opponent_doubled', opponent['doubled']),
+        ('opponent_passed', opponent['passed']),
+        ('opponent_isolated_d_pawn', opponent['isolated_d_pawn']),
+        ('own_bishop_pair', own_bp),
+        ('opponent_bishop_pair', opp_bp),
     )
-    return tuple(categories.items()), tuple(features.items())
+    return categories, features
 
 
 def position_profile(stops: Sequence[JsonObject], color: bool) -> JsonObject:

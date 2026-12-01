@@ -20,6 +20,7 @@ from .model import Evidence, arrival_moves, move_counts, prepare
 from .openings import name_flow
 from .preparation import Evaluator, chess_facts
 from .schema import JsonObject, Position
+from .session import current_session
 from .spread import assert_outcomes, recursive_spread, stopping_counts, stopping_spread, variance_bounds
 from .spread import mixture as spread_mixture
 from .status import Status
@@ -169,7 +170,10 @@ def database_table(
     """Legal moves and Dirichlet parameters for one cached position; reusable across sampling batches."""
     moves = sorted(children(position))
     rows = {r['uci']: counts(r) for r in data['moves']}
-    residual = validate(data, position)
+    session = current_session()
+    residual = session.residuals.get((id(data), position)) if session is not None else None
+    if residual is None:
+        residual = validate(data, position)
     observations = [rows.get(move, [0, 0, 0]) for move in moves]
     if sum(residual):
         observations.append(residual)
@@ -219,6 +223,8 @@ class LocalComparisons:
         self.posterior, self.database, self.owner = posterior, database, owner
         self.influence = posterior.influence()
         self._variance: dict[Position, float] = {}
+        self._opponent_cache: dict[tuple[Position, int], tuple[float, list[float]]] = {}
+        self._own_cache: dict[tuple[Position, Position], OwnComparison | None] = {}
 
     def value_variance(self, k: Position) -> float:
         if k not in self._variance:
@@ -234,6 +240,10 @@ class LocalComparisons:
 
     def opponent(self, k: Position, j: int) -> tuple[float, list[float]]:
         """Repertoire value before an opponent reply minus the value after it: mean and 95% interval."""
+        cache_key = (k, j)
+        cached = self._opponent_cache.get(cache_key)
+        if cached is not None:
+            return cached
         posterior, branch = self.posterior, self.posterior.model[k].branches[j]
         before = posterior.values[k][COMPLETED]
         reach = self.influence[k]
@@ -260,7 +270,9 @@ class LocalComparisons:
             after = component[0]
             variance = self.value_variance(k) + component[1] * (1 - 2 * probability)
         drop = before - after
-        return drop, comparison_interval(drop, variance, component, coefficient)
+        result = (drop, comparison_interval(drop, variance, component, coefficient))
+        self._opponent_cache[cache_key] = result
+        return result
 
     def own(self, k: Position, target: Position) -> OwnComparison | None:
         """Parent database score, the selected move's database score and the continuation after it.
@@ -269,7 +281,11 @@ class LocalComparisons:
         is the whole table after it, which the continuation also uses, so those two covary. Tables upstream of
         the position are independent of everything after it.
         """
+        cache_key = (k, target)
+        if cache_key in self._own_cache:
+            return self._own_cache[cache_key]
         if position_of(k) not in self.database:
+            self._own_cache[cache_key] = None
             return None
         parent, parent_variance = self.database[position_of(k)]
         after = self.posterior.values[target][COMPLETED]
@@ -304,6 +320,7 @@ class LocalComparisons:
                 selected - parent, parent_variance + selected_variance, gain_component, gain_coefficient
             )
             result['continuation_gain'] = comparison_interval(after - selected, continuation_variance)
+        self._own_cache[cache_key] = result
         return result
 
 
@@ -539,7 +556,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
             if scope['id'] != 'overall':
                 chapter = chapters[scope['id']]
                 entries = [e['position'] for e in chapter['entries']]
-                flows = name_flow(evaluator, manifest['root_weights'], exact, stop_at=entries)
+                flows = name_flow(evaluator, manifest['root_weights'], exact, stop_at=entries, only_reaching=True)
                 entry_sources: dict[Position, list[JsonObject]] = {}
                 for entry in chapter['entries']:
                     weights = flows.get(entry['position'], {})

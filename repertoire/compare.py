@@ -40,7 +40,7 @@ from .context import DEFAULT_CACHE, AnalysisContext, file_sha256
 from .evaluate import COMPLETED, KNOWN, UNKNOWN, Route, Weights, backward, by_position, reaches, select_alternatives
 from .explorer import CacheMiss, Explorer, add_token_option, apply_token_file, counts, lichess_headers, survey
 from .graph import Graph, Transitions, parse_games, read_games, resolve, topology
-from .layout import data_json, report_directory
+from .layout import data_json_bytes, report_directory
 from .model import Evidence, MissingEvidence, Model, Sampled, empirical, prepare, score
 from .preparation import Evaluator, chess_facts, line_text, position_lines
 from .ratings import Context, unavailable
@@ -302,12 +302,16 @@ class Comparison:
             self.repertoire_games,
             self.color,
             manifest['configuration'].get('exclude', []),
+            repertoire=self.repertoire,
         )
         self.entry, self.entry_basis = (parse_entry(entry), 'given') if entry else (self.common_entry(), 'common')
         self.evidence: Evidence = {}
         self.cache: dict[tuple[tuple[int, int], ...], Scenario]
         self.posteriors: dict[tuple[tuple[int, int], ...], Posterior]
         self.cache, self.posteriors = {}, {}
+        self._metrics_context: dict[
+            tuple[tuple[int, int], ...], tuple[Evaluator, dict[Position, str], dict[Position, JsonObject]]
+        ] = {}
 
     def common_entry(self) -> Position:
         return common_entry(self.candidate, self.decisions)
@@ -453,18 +457,25 @@ class Comparison:
         """Preparation after one board: depth, own moves to know, gaps, reply variety and opponent ratings."""
         if start not in scenario.graph.nodes:
             return None
-        evaluator = Evaluator(
-            scenario.graph,
-            self.color,
-            self.evidence,
-            chess_facts(scenario.graph, self.color, self.evidence),
-            scenario.policy,
-            sparse=self.sparse,
-        )
-        lines = position_lines(scenario.graph)
+        key = scenario.choice.key()
+        cached = self._metrics_context.get(key)
+        if cached is None:
+            evaluator = Evaluator(
+                scenario.graph,
+                self.color,
+                self.evidence,
+                chess_facts(scenario.graph, self.color, self.evidence),
+                scenario.policy,
+                sparse=self.sparse,
+            )
+            lines = position_lines(scenario.graph)
+            root_local = Context(evaluator, self.roots).local
+            cached = (evaluator, lines, root_local)
+            self._metrics_context[key] = cached
+        evaluator, lines, root_local = cached
         result = scope_metrics(evaluator, {start: 1.0}, lines)
         value = evaluator.evaluate({start: 1.0})
-        incoming = Context(evaluator, self.roots).local.get(start, unavailable('no preceding opponent move'))
+        incoming = root_local.get(start, unavailable('no preceding opponent move'))
         rating = Context(evaluator, {start: 1.0}, {start: incoming}).score_evidence()
         routes = evaluator.routes({start: 1.0}, replies=True)
         prefix = lines.get(start, '')
@@ -910,7 +921,7 @@ def write_outputs(result: JsonObject, data_dir: str | Path, report_dir: str | Pa
     data.parent.mkdir(parents=True, exist_ok=True)
     page = Path(report_dir) / 'comparisons' / f'{name}.md'
     result['outputs'].update(data=str(data.resolve()), report=str(page.resolve()))
-    data.write_text(data_json(result), encoding='utf-8')
+    data.write_bytes(data_json_bytes(result))
     page.parent.mkdir(parents=True, exist_ok=True)
     page.write_text(render(result, page), encoding='utf-8', newline='\n')
     return page

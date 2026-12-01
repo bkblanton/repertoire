@@ -12,14 +12,14 @@ Nothing here reads the network; evidence is supplied by the caller.
 
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 import chess.pgn
 
 from .board_cache import canonical, position_of, terminal_white, turn
-from .graph import Graph, Policy, Transitions, alternative_transitions, parse_games, reachable
+from .graph import Graph, Node, Policy, Transitions, alternative_transitions, parse_games, reachable
 from .schema import Position
 
 if TYPE_CHECKING:
@@ -198,6 +198,56 @@ def copy_lines(
     return kept
 
 
+def _has_stable_chapter_ids(games: Sequence[chess.pgn.Game], exclusions: Collection[str]) -> bool:
+    """Whether every included game has a unique explicit ChapterURL ID disjoint from candidate IDs."""
+    seen: set[str] = set()
+    for game in games:
+        cid = game.headers.get('ChapterURL', '').rstrip('/').split('/')[-1]
+        if not cid or cid.startswith(CANDIDATE_PREFIX):
+            return False
+        if cid in exclusions:
+            continue
+        if cid in seen:
+            return False
+        seen.add(cid)
+    return bool(seen)
+
+
+def _merge_graphs(first: Graph, second: Graph) -> Graph:
+    """Merge two disjoint-chapter graphs in priority order, matching `parse_games([*first, *second])`."""
+    nodes: dict[Position, Node] = dict(first.nodes)
+    for k, second_node in second.nodes.items():
+        first_node = nodes.get(k)
+        if first_node is None:
+            nodes[k] = second_node
+            continue
+        edges = {**first_node.edges, **second_node.edges}
+        provenance = {uci: set(cids) for uci, cids in first_node.provenance.items()}
+        for uci, cids in second_node.provenance.items():
+            provenance[uci] = provenance[uci] | cids if uci in provenance else set(cids)
+        chapter_moves = {**first_node.chapter_moves, **second_node.chapter_moves}
+        move_paths = {uci: list(paths) for uci, paths in first_node.move_paths.items()}
+        for uci, paths in second_node.move_paths.items():
+            if uci in move_paths:
+                move_paths[uci].extend(paths)
+            else:
+                move_paths[uci] = list(paths)
+        nodes[k] = Node(
+            fen=first_node.fen,
+            path=first_node.path,
+            chapters=first_node.chapters | second_node.chapters,
+            edges=edges,
+            provenance=provenance,
+            chapter_moves=chapter_moves,
+            move_paths=move_paths,
+        )
+    return Graph(
+        nodes=nodes,
+        chapters=[*first.chapters, *second.chapters],
+        roots=list(dict.fromkeys([*first.roots, *second.roots])),
+    )
+
+
 class Scenarios:
     """Hypothetical repertoires: candidate chapters, trimmed to the chosen options, before your own chapters."""
 
@@ -209,10 +259,28 @@ class Scenarios:
         repertoire_games: Sequence[chess.pgn.Game],
         color: bool,
         exclusions: Iterable[str] = (),
+        *,
+        repertoire: Graph | None = None,
     ) -> None:
         self.candidate, self.games, self.decisions = candidate, candidate_games, decisions
         self.repertoire_games, self.color, self.exclusions = repertoire_games, color, list(exclusions)
         self.ids = [c['id'] for c in candidate.chapters]
+        self._base_graph: Graph | None = repertoire
+        self._stable_base = _has_stable_chapter_ids(self.repertoire_games, self.exclusions) and not any(
+            CANDIDATE_PREFIX + cid in self.exclusions for cid in self.ids
+        )
+
+    def _repertoire(self) -> Graph:
+        if self._base_graph is None:
+            self._base_graph = parse_games(self.repertoire_games, self.exclusions)
+        return self._base_graph
+
+    def _combine(self, candidate_games: Sequence[chess.pgn.Game]) -> Graph:
+        if not candidate_games:
+            return self._repertoire()
+        if self._stable_base:
+            return _merge_graphs(parse_games(candidate_games, self.exclusions), self._repertoire())
+        return parse_games([*candidate_games, *self.repertoire_games], self.exclusions)
 
     def keep(self, choice: Choice) -> dict[Position, tuple[set[str], bool]]:
         """Decision board -> (candidate chapters allowed past it, whether their lines there are adopted)."""
@@ -243,7 +311,7 @@ class Scenarios:
         return result
 
     def graph(self, choice: Choice) -> Graph:
-        return parse_games([*self.candidate_games_for(choice), *self.repertoire_games], self.exclusions)
+        return self._combine(self.candidate_games_for(choice))
 
     def fixed(self, choice: Choice) -> dict[Position, str]:
         """The move each active decision plays; the scorer must not reconsider these boards."""
@@ -256,10 +324,7 @@ class Scenarios:
 
     def superset(self, policy: Policy, roots: Iterable[Position]) -> tuple[Graph, Transitions, list[Position]]:
         """Every board any scenario can reach, with every candidate line included, for planning evidence."""
-        graph = parse_games(
-            [*(self._full(cid, game) for cid, game in zip(self.ids, self.games)), *self.repertoire_games],
-            self.exclusions,
-        )
+        graph = self._combine([self._full(cid, game) for cid, game in zip(self.ids, self.games)])
         transitions = alternative_transitions(graph, self.color, policy)
         return graph, transitions, reachable(transitions, [*roots, *graph.roots])
 

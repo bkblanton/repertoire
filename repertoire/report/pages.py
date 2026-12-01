@@ -90,6 +90,19 @@ def opening_details_page(bundle: Bundle, refs: Chapters, warnings: Sequence[str]
     catalog = {row['id']: row for row in data.get('catalog', [])}
     sparse = bundle['report']['manifest']['sparse_threshold']
     positions = visible_positions(scope_by_id(bundle.get('character')).get('overall', {}))
+    data_positions = data.get('positions', {})
+    origins_by_opening: dict[str, list[tuple[JsonObject, float, float]]] = {}
+    for position in positions:
+        origin = data_positions.get(position['position'])
+        if not origin:
+            continue
+        contributions = origin.get('opening_reach_contributions')
+        if not contributions:
+            continue
+        fractions = origin['opening_reach_fractions']
+        for opening_id, contribution in contributions.items():
+            if contribution:
+                origins_by_opening.setdefault(opening_id, []).append((position, contribution, fractions[opening_id]))
     for row in rows:
         text += section('## ' + escape(row['name']) + ' (' + escape(row['eco']) + ')', anchors[row['id']])
         parents = [p for p in row['parent_ids'] if p in reached]
@@ -142,12 +155,7 @@ def opening_details_page(bundle: Bundle, refs: Chapters, warnings: Sequence[str]
             ],
             values,
         )
-        origins: list[tuple[JsonObject, float, float]] = []
-        for position in positions:
-            origin = data['positions'].get(position['position'], {})
-            contribution = origin.get('opening_reach_contributions', {}).get(row['id'], 0.0)
-            if contribution:
-                origins.append((position, contribution, origin['opening_reach_fractions'][row['id']]))
+        origins = origins_by_opening.get(row['id'], [])
         if origins:
             headers, values = drop_uniform(
                 [
@@ -182,14 +190,24 @@ def chapter_page(
     warnings: Sequence[str],
     chapter_top: int,
     position_top: int,
+    *,
+    characters: dict[str, JsonObject] | None = None,
+    preparation: dict[str, JsonObject] | None = None,
+    vulnerabilities: dict[str, JsonObject] | None = None,
+    engine: dict[str, JsonObject] | None = None,
+    engine_loaded: bool = False,
+    neighbors: Sequence[str] | None = None,
 ) -> list[str]:
     """Everything about one chapter on its own page; scores are conditional on first entry."""
     r = bundle['report']
     color = r['color']
     cid = chapter['id']
-    characters = scope_by_id(bundle.get('character'))
-    preparation = scope_by_id(bundle.get('preparation'))
-    vulnerabilities = scope_by_id(bundle.get('vulnerabilities'), 'chapters')
+    if characters is None:
+        characters = scope_by_id(bundle.get('character'))
+    if preparation is None:
+        preparation = scope_by_id(bundle.get('preparation'))
+    if vulnerabilities is None:
+        vulnerabilities = scope_by_id(bundle.get('vulnerabilities'), 'chapters')
     index = refs.entries[cid][0]
     code = f'{color[0].upper()}{index}'
     anchor = refs.anchor(cid)
@@ -199,7 +217,8 @@ def chapter_page(
     links = ['[Summary](@summary)', '[Full report](@report)', f'[{color.title()} chapters](#{color}-chapters)']
     if refs.study_link(cid):
         links.append(refs.study_link(cid, 'Lichess study'))
-    neighbors = [c['id'] for c in r['chapters']]
+    if neighbors is None:
+        neighbors = [c['id'] for c in r['chapters']]
     position = neighbors.index(cid)
     if position > 0:
         links.append('Previous: ' + refs.label(neighbors[position - 1]))
@@ -244,7 +263,8 @@ def chapter_page(
     depth = s.get('prepared_depth', {}).get('expected_answers')
     reach = s.get('entry_probability')
     alternative = bool(chapter.get('policy_overrides'))
-    engine = scope_by_id(bundle.get('engine')) if engine_resolved(bundle) else None
+    if not engine_loaded:
+        engine = scope_by_id(bundle.get('engine')) if engine_resolved(bundle) else None
     reach_text = percentage(reach) + (f'<br>{encounters(reach, color.title())}' if reach else '')
     if alternative:
         reach_text += '<br>Overall ' + percentage(s.get('overall_policy_entry_probability', reach))
@@ -512,9 +532,23 @@ def full_report(
             ],
         )
         text += ['</details>', '']
+        vulnerabilities = scope_by_id(b.get('vulnerabilities'), 'chapters')
+        engine_scopes = scope_by_id(b.get('engine')) if engine_resolved(b) else None
+        neighbors = [c['id'] for c in r['chapters']]
         for chapter in r['chapters']:
             pages[f'chapters/{refs.page(chapter["id"])}'] = chapter_page(
-                b, chapter, refs, warnings, chapter_top, position_top
+                b,
+                chapter,
+                refs,
+                warnings,
+                chapter_top,
+                position_top,
+                characters=characters,
+                preparation=preparation,
+                vulnerabilities=vulnerabilities,
+                engine=engine_scopes,
+                engine_loaded=True,
+                neighbors=neighbors,
             )
         if b.get('openings') is not None:
             pages[f'openings/{color}.md'] = opening_details_page(b, refs, warnings)

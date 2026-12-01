@@ -34,14 +34,14 @@ from . import (
     vulnerabilities,
 )
 from . import score as scoring
-from .attribution import write_text
+from .attribution import write_bytes
 from .context import DEFAULT_CACHE
 from .explorer import add_token_option, apply_token_file, observe_cache
-from .layout import data_json, report_directory
+from .layout import data_json_bytes, report_directory
 from .render import defer_report_outputs
 from .report.generate import generate, page_names
 from .schema import JsonObject
-from .session import build_session, current_session, read_json_and_sha256, record_written_json
+from .session import build_session, current_session, read_json_and_sha256, record_written_json_bytes
 
 # Comparisons never affect the repertoire's own analyses; only their own step depends on this code.
 COMPARISON_CODE = ('compare.py', 'alternatives.py')
@@ -121,10 +121,10 @@ def file_inputs(paths: Iterable[str | Path]) -> dict[str, str | None]:
 
 
 def write_json(path: str | Path, value: Any, *, cache: bool = True) -> None:
-    text = data_json(value)
-    write_text(path, text)
+    raw = data_json_bytes(value)
+    write_bytes(path, raw)
     if cache:
-        record_written_json(path, text, value)
+        record_written_json_bytes(path, raw, value)
 
 
 def code_inputs(presentation: bool = False) -> dict[str, str | None]:

@@ -228,12 +228,18 @@ def attach_outcomes(bundle: Bundle) -> None:
     vulnerabilities = bundle.get('vulnerabilities', {})
     scopes = [vulnerabilities.get('overall', {}), *vulnerabilities.get('chapters', [])]
     color = bundle['report']['color'] == 'white'
+    unprepared_cache: dict[tuple[int, int, int, float | None], JsonObject] = {}
     for scope in scopes:
         positions = {r['position']: r for r in character.get(scope.get('id', 'overall'), {}).get('positions', [])}
         rows = list(scope.get('all_signed_rows', [])) + list(scope.get('strengths', []))
         for ranking in scope.get('rankings', {}).values():
             rows.extend(ranking)
+        seen: set[int] = set()
         for row in rows:
+            row_id = id(row)
+            if row_id in seen:
+                continue
+            seen.add(row_id)
             row['reference_outcomes'] = (
                 positions.get(row['position'], {}).get('outcomes') if row['kind'] == 'opponent' else None
             )
@@ -241,7 +247,13 @@ def attach_outcomes(bundle: Bundle) -> None:
                 row['move_outcomes'] = positions.get(row['target'], {}).get('outcomes')
             else:
                 fixed = row['move_score'] if row.get('score_basis') == 'terminal result' else None
-                row['move_outcomes'] = summarize_outcomes(stopping_wdl(row['counts_white_draw_black'], color, fixed))
+                c = row['counts_white_draw_black']
+                cache_key = (c[0], c[1], c[2], fixed)
+                outcome = unprepared_cache.get(cache_key)
+                if outcome is None:
+                    outcome = summarize_outcomes(stopping_wdl(c, color, fixed))
+                    unprepared_cache[cache_key] = outcome
+                row['move_outcomes'] = outcome
 
 
 def attach_insights(bundle: Bundle) -> None:

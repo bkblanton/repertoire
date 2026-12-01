@@ -3,14 +3,14 @@
 from dataclasses import dataclass, field
 from typing import cast
 
-from .board_cache import children, owner_outcome, position_of, turn
+from .board_cache import owner_outcome, position_of, sorted_children, turn
 from .explorer import counts, validate
 from .graph import Graph
 from .schema import Position
 from .session import current_session
 
 
-@dataclass
+@dataclass(slots=True)
 class Branch:
     move: str | None = None
     target: str | None = None
@@ -20,7 +20,7 @@ class Branch:
     weight: float | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class ModelNode:
     mode: str
     branches: list[Branch]
@@ -63,12 +63,27 @@ def prepare_node(k: Position, selected: Selected, color: bool, evidence: Evidenc
         raise MissingEvidence(position)
     data = evidence[position]
     session = current_session()
-    residual = session.residuals.get((id(data), position)) if session is not None else None
-    if residual is None:
-        residual = validate(data, position)
-    total = sum(counts(data))
     if turn(position) == color:
-        return ModelNode("stop", [Branch(counts=counts(data), kind="theory_leaf")], total)
+        if session is not None:
+            residual = session.residuals.get((id(data), position))
+            if residual is None:
+                validate(data, position)
+        else:
+            validate(data, position)
+        data_counts = counts(data)
+        return ModelNode("stop", [Branch(counts=data_counts, kind="theory_leaf")], sum(data_counts))
+    table_key = (id(data), position)
+    parsed = session.parsed_tables.get(table_key) if session is not None else None
+    if parsed is not None:
+        total, rows, residual = parsed
+    else:
+        residual = session.residuals.get(table_key) if session is not None else None
+        if residual is None:
+            residual = validate(data, position)
+        total = sum(counts(data))
+        rows = {r["uci"]: counts(r) for r in data["moves"]}
+        if session is not None and table_key in session.residuals:
+            session.parsed_tables[table_key] = (total, rows, residual)
     if not total:
         return ModelNode(
             "stop",
@@ -76,22 +91,43 @@ def prepare_node(k: Position, selected: Selected, color: bool, evidence: Evidenc
             0,
             [target for target, _ in selected.values() if target is not None],
         )
-    rows = {r["uci"]: counts(r) for r in data["moves"]}
     branches = []
-    moves = children(position)
-    for uci in sorted(moves):
-        target = selected.get(uci, (None, None))[0]
-        repetition = uci in selected and target is None
-        branches.append(
-            Branch(
-                move=uci,
-                target=target,
-                counts=rows.get(uci, [0, 0, 0]),
-                kind="repetition" if repetition else None if target else "deviation",
-                fixed_score=REPETITION if repetition else None if target else owner_outcome(moves[uci], color),
+    zero_counts = [0, 0, 0]
+    for uci, child_pos in sorted_children(position):
+        entry = selected.get(uci)
+        if entry is not None:
+            target = entry[0]
+            if target is None:
+                branches.append(
+                    Branch(
+                        move=uci,
+                        target=None,
+                        counts=rows.get(uci, zero_counts),
+                        kind="repetition",
+                        fixed_score=REPETITION,
+                    )
+                )
+            else:
+                branches.append(
+                    Branch(
+                        move=uci,
+                        target=target,
+                        counts=rows.get(uci, zero_counts),
+                        kind=None,
+                        fixed_score=None,
+                    )
+                )
+        else:
+            branches.append(
+                Branch(
+                    move=uci,
+                    target=None,
+                    counts=rows.get(uci, zero_counts),
+                    kind="deviation",
+                    fixed_score=owner_outcome(child_pos, color),
+                )
             )
-        )
-    if sum(residual):
+    if residual[0] or residual[1] or residual[2]:
         branches.append(Branch(counts=residual, kind="no_recorded_continuation"))
     return ModelNode("opponent", branches, total)
 

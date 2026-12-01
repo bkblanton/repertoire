@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import gc
 import hashlib
-import json
 import os
 import stat as stat_mod
 from collections.abc import Iterable, Iterator
@@ -16,6 +15,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import orjson
 
 from .schema import JsonObject, Position
 
@@ -42,6 +43,8 @@ class BuildSession:
         self.explorer: dict[str, tuple[dict[str, Any], str, JsonObject, list[int]]] = {}
         # (id(data), position) -> validated residual for tables kept alive in self.explorer
         self.residuals: dict[tuple[int, Position], list[int]] = {}
+        # (id(data), position) -> (total_games, uci_to_counts, residual) for cached tables
+        self.parsed_tables: dict[tuple[int, Position], tuple[int, dict[str, list[int]], list[int]]] = {}
 
     def resolve(self, path: str | Path) -> str:
         key = os.fspath(path)
@@ -111,7 +114,7 @@ class BuildSession:
         raw = Path(resolved).read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
         self.digests[identity] = digest
-        value = json.loads(raw)
+        value = orjson.loads(raw)
         if not consume:
             self.json_values[(resolved, digest)] = value
             gc.freeze()
@@ -138,6 +141,7 @@ def build_session() -> Iterator[BuildSession]:
         session.explorer.clear()
         session.graphs.clear()
         session.residuals.clear()
+        session.parsed_tables.clear()
         gc.unfreeze()
 
 
@@ -147,7 +151,7 @@ def read_json_and_sha256(path: str | Path, *, consume: bool = False) -> tuple[An
     if session is not None:
         return session.read_json(path, consume=consume)
     raw = Path(path).read_bytes()
-    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+    return orjson.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
 def cached_file_sha256(path: str | Path) -> str:
@@ -158,6 +162,14 @@ def cached_file_sha256(path: str | Path) -> str:
         if digest is not None:
             return digest
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def record_written_json_bytes(path: str | Path, raw: bytes, value: Any) -> None:
+    """Cache the digest and in-memory value of a just-written compact JSON file in the active build session."""
+    session = _current.get()
+    if session is None or b'\n' in raw:
+        return
+    session.record_bytes(path, raw, value, cache_json=True)
 
 
 def record_written_json(path: str | Path, text: str, value: Any) -> None:

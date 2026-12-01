@@ -16,13 +16,13 @@ from typing import Any, cast
 import chess.pgn
 
 from . import SCHEMA_VERSION
-from .attribution import write_text
+from .attribution import write_bytes, write_text
 from .board_cache import canonical, children, fen_number, fen_position, move_text, next_number, route_line, san, turn
 from .chapter_order import DEFAULT_ORDER, saved_chapter_order
 from .context import selected_policy
 from .coverage import goal_from_config
 from .graph import chapter_ids, parse_games, read_games
-from .layout import data_json, report_directory
+from .layout import data_json_bytes, report_directory
 from .schema import JsonObject, Position
 from .score import load_config
 from .session import read_json_and_sha256
@@ -42,7 +42,7 @@ MoveTree = list[Any]
 def _write_json_atomic(path: str | Path, value: Any) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_text(path, data_json(value))
+    write_bytes(path, data_json_bytes(value))
 
 
 def _same_float(a: float | None, b: float | None, tol: float = EPSILON) -> bool:

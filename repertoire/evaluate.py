@@ -66,7 +66,9 @@ def fold(
             continue
         parts = []
         for b, (p, s) in zip(model[k].branches, sampled[k]):
-            if np.ndim(p) == 0 and p == 0:
+            if (type(p) is float or type(p) is int) and not p:
+                continue
+            if not (type(p) is float or type(p) is int) and np.ndim(p) == 0 and p == 0:
                 continue
             parts.append((b, p, values[b.target] if b.target is not None else stop_value(b, s)))
         values[k] = combine(k, parts)
@@ -78,9 +80,60 @@ def backward(
 ) -> dict[Position, np.ndarray]:
     """Each position's component vector. With `width`, every probability and score is an array of that many
     simulated draws and each vector has one column per draw; the tests use this to check the calculated uncertainty."""
+    if width is None:
+        values: dict[Position, np.ndarray] = {}
+        for k in order:
+            v0 = v1 = v2 = v3 = v4 = v5 = v6 = v7 = 0.0
+            for b, (p, s) in zip(model[k].branches, sampled[k]):
+                if not p:
+                    continue
+                pf = float(p)
+                if b.target is not None:
+                    tv = values[b.target]
+                    v0 += pf * float(tv[0])
+                    v1 += pf * float(tv[1])
+                    v2 += pf * float(tv[2])
+                    v3 += pf * float(tv[3])
+                    v4 += pf * float(tv[4])
+                    v5 += pf * float(tv[5])
+                    v6 += pf * float(tv[6])
+                    v7 += pf * float(tv[7])
+                else:
+                    sf = 0.5 if s is None else float(s)
+                    v7 += pf * sf
+                    if b.fixed_score is None:
+                        c = b.counts
+                        n = c[0] + c[1] + c[2]
+                        if not n:
+                            v1 += pf
+                            if sparse_threshold > 0:
+                                v3 += pf
+                        else:
+                            v0 += pf * sf
+                            if n < sparse_threshold:
+                                v3 += pf
+                                v2 += pf * sf
+                            if b.kind == "theory_leaf":
+                                v4 += pf
+                            elif b.kind == "deviation":
+                                v5 += pf
+                            else:
+                                v6 += pf
+                    else:
+                        v0 += pf * sf
+                        if b.kind == "theory_leaf":
+                            v4 += pf
+                        elif b.kind == "deviation":
+                            v5 += pf
+                        else:
+                            v6 += pf
+            if abs(v1 + v4 + v5 + v6 - 1.0) > 1e-9:
+                raise AssertionError(f"Probability conservation failed at {k}")
+            values[k] = np.array([v0, v1, v2, v3, v4, v5, v6, v7], dtype=float)
+        return values
 
     def combine(k: Position, parts: list[tuple[Branch, float | np.ndarray, np.ndarray]]) -> np.ndarray:
-        v = np.zeros(8 if width is None else (8, width))
+        v = np.zeros((8, width))
         for _, p, value in parts:
             v += p * value
         if not np.allclose(v[UNKNOWN] + v[LEAF] + v[DEVIATION] + v[OTHER], 1, atol=1e-9):
@@ -255,15 +308,29 @@ def reaches(
         if weight:
             mass[k] += weight
     left = 0.0
-    for k in reversed(order):
-        if position_of(k) in stop_at:
-            left += mass[k]
-            continue
-        for b, (p, _) in zip(model[k].branches, sampled[k]):
-            if b.target is None:
-                left += mass[k] * p
-            else:
-                mass[b.target] += mass[k] * p
+    if stop_at:
+        for k in reversed(order):
+            m = mass[k]
+            if type(m) is float and not m:
+                continue
+            if position_of(k) in stop_at:
+                left += m
+                continue
+            for b, (p, _) in zip(model[k].branches, sampled[k]):
+                if b.target is None:
+                    left += m * p
+                else:
+                    mass[b.target] += m * p
+    else:
+        for k in reversed(order):
+            m = mass[k]
+            if type(m) is float and not m:
+                continue
+            for b, (p, _) in zip(model[k].branches, sampled[k]):
+                if b.target is None:
+                    left += m * p
+                else:
+                    mass[b.target] += m * p
     if not np.allclose(left, sum(roots.values()), atol=1e-9):
         raise AssertionError("Forward reach does not conserve probability")
     return mass
@@ -423,16 +490,19 @@ def best_routes(
     stop_at = set(stop_at)
     best: dict[Position, Route] = {k: (w, k, ()) for k, w in roots.items() if w > 0}
     for k in reversed(order):
-        if k not in best or position_of(k) in stop_at:
+        if k not in best or (stop_at and position_of(k) in stop_at):
             continue
         probability, root, moves = best[k]
+        reply_children: dict[str, Position] | None = None
         for b, (p, _) in zip(model[k].branches, sampled[k]):
             if p <= 0:
                 continue
             if b.target is not None:
                 target = b.target
             elif replies and b.kind == "deviation":
-                target = children(position_of(k))[cast(str, b.move)]
+                if reply_children is None:
+                    reply_children = children(position_of(k))
+                target = reply_children[cast(str, b.move)]
             else:
                 continue
             candidate = probability * p, root, (*moves, cast(str, b.move))

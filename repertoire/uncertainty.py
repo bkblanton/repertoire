@@ -19,6 +19,7 @@ from functools import lru_cache
 from typing import TypedDict, cast, overload
 
 import numpy as np
+from scipy.special import betainc, betaincinv  # type: ignore[import-untyped]
 
 from .board_cache import position_of
 from .evaluate import COMPLETED, DEVIATION, KNOWN, LEAF, OTHER, UNKNOWN, Weights, backward, can_enter
@@ -62,55 +63,23 @@ def dirichlet_variance(alpha: np.ndarray, gradient: np.ndarray) -> float:
     return max(0.0, (float((weights * gradient * gradient).sum()) - mean * mean) / (total + 1))
 
 
-def _continued_fraction(a: float, b: float, x: float) -> float:
-    tiny, c, d = 1e-300, 1.0, 1.0 - (a + b) * x / (a + 1)
-    d = 1.0 / (d if abs(d) > tiny else tiny)
-    result = d
-    for m in range(1, 10000):
-        for numerator in (
-            m * (b - m) * x / ((a + 2 * m - 1) * (a + 2 * m)),
-            -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 2 * m + 1)),
-        ):
-            d = 1.0 + numerator * d
-            d = 1.0 / (d if abs(d) > tiny else tiny)
-            c = 1.0 + numerator / c
-            c = c if abs(c) > tiny else tiny
-            result *= d * c
-        if abs(d * c - 1.0) < 1e-14:
-            break
-    return result
-
-
 def beta_cdf(x: float, a: float, b: float) -> float:
     """Regularized incomplete beta function I_x(a, b)."""
     if x <= 0:
         return 0.0
     if x >= 1:
         return 1.0
-    front = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x))
-    if x < (a + 1) / (a + b + 2):
-        return front * _continued_fraction(a, b, x) / a
-    return 1.0 - front * _continued_fraction(b, a, 1.0 - x) / b
+    return float(betainc(a, b, x))
 
 
 @lru_cache(maxsize=65536)
 def beta_quantile(p: float, a: float, b: float) -> float:
-    """The p-quantile of Beta(a, b): Newton steps from the mean, kept inside a shrinking bisection bracket."""
-    log_norm = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
-    low, high, x = 0.0, 1.0, a / (a + b)
-    for _ in range(200):
-        f = beta_cdf(x, a, b) - p
-        if f == 0:
-            return x
-        low, high = (x, high) if f < 0 else (low, x)
-        density = math.exp(log_norm + (a - 1) * math.log(x) + (b - 1) * math.log1p(-x))
-        candidate = x - f / density if density > 0 else -1.0
-        if not low < candidate < high:
-            candidate = (low + high) / 2
-        if abs(candidate - x) <= 1e-15 * candidate:
-            return candidate
-        x = candidate
-    return x
+    """The p-quantile of Beta(a, b)."""
+    if p <= 0:
+        return 0.0
+    if p >= 1:
+        return 1.0
+    return float(betaincinv(a, b, p))
 
 
 def score_interval(mean: float, variance: float) -> list[float]:

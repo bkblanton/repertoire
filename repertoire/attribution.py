@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypedDict
 
-from .board_cache import children
+from .board_cache import child_position
 from .graph import Graph
 from .schema import JsonObject, Position
 
@@ -26,14 +26,7 @@ class ChapterAttribution(TypedDict):
     basis: str
 
 
-def write_text(path: str | Path, text: str) -> None:
-    """Replace complete outputs atomically, tolerating brief Windows sync locks."""
-    path = Path(path)
-    with tempfile.NamedTemporaryFile(
-        mode='w', encoding='utf-8', dir=path.parent, prefix='.chapter-attribution-', suffix='.tmp', delete=False
-    ) as stream:
-        temporary = Path(stream.name)
-        stream.write(text)
+def _replace_with_retry(temporary: Path, path: Path) -> None:
     try:
         for attempt in range(8):
             try:
@@ -47,6 +40,28 @@ def write_text(path: str | Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def write_bytes(path: str | Path, data: bytes) -> None:
+    """Replace complete binary outputs atomically, tolerating brief Windows sync locks."""
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(
+        mode='wb', dir=path.parent, prefix='.chapter-attribution-', suffix='.tmp', delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        stream.write(data)
+    _replace_with_retry(temporary, path)
+
+
+def write_text(path: str | Path, text: str) -> None:
+    """Replace complete outputs atomically, tolerating brief Windows sync locks."""
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(
+        mode='w', encoding='utf-8', dir=path.parent, prefix='.chapter-attribution-', suffix='.tmp', delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        stream.write(text)
+    _replace_with_retry(temporary, path)
+
+
 class Attribution:
     def __init__(self, graph: Graph) -> None:
         self.graph = graph
@@ -58,10 +73,16 @@ class Attribution:
         return sorted(set(ids), key=lambda cid: (self.order.get(cid, len(self.order)), cid))
 
     def position_or_move(self, position: str, move: str | None = None) -> ChapterAttribution:
-        position = ' '.join(position.split()[:4])
         identity = position, move
-        if identity in self.cache:
-            return self.cache[identity]
+        cached = self.cache.get(identity)
+        if cached is not None:
+            return cached
+        if position.count(' ') > 3:
+            position = ' '.join(position.split()[:4])
+            identity = position, move
+            cached = self.cache.get(identity)
+            if cached is not None:
+                return cached
         node = self.graph.nodes.get(position)
         context = self.ordered(node.chapters) if node else []
         sources: list[str]
@@ -74,7 +95,10 @@ class Attribution:
         else:
             basis = 'unprepared move'
             if node:
-                target = self.graph.nodes.get(children(position)[move])
+                after = child_position(position, move)
+                if after is None:
+                    raise KeyError(move)
+                target = self.graph.nodes.get(after)
                 if target:
                     transpositions, basis = self.ordered(target.chapters), 'transposition'
         result: ChapterAttribution = dict(
@@ -129,21 +153,27 @@ def enrich(report: JsonObject, graph: Graph) -> JsonObject:
                     for row in distribution:
                         row['example_chapter_attribution'] = examples[row['example_position'], row['example_line']]
     else:
-        # Rankings reuse the row objects of all_signed_rows; visit each object once.
+        # Rankings reuse the row objects of all_signed_rows; visit each container object once.
         seen: set[int] = set()
 
         def visit(item: Any) -> None:
-            if id(item) in seen:
-                return
-            seen.add(id(item))
             if isinstance(item, list):
+                item_id = id(item)
+                if item_id in seen:
+                    return
+                seen.add(item_id)
                 for child in item:
-                    visit(child)
+                    if isinstance(child, (dict, list)):
+                        visit(child)
             elif isinstance(item, dict):
+                item_id = id(item)
+                if item_id in seen:
+                    return
+                seen.add(item_id)
                 if item.get('kind') in ('own', 'opponent') and 'position' in item and 'move' in item:
                     item['chapter_attribution'] = attribution.position_or_move(item['position'], item['move'])
-                for field, child in list(item.items()):
-                    if field != 'chapter_attribution':
+                for field, child in item.items():
+                    if field != 'chapter_attribution' and isinstance(child, (dict, list)):
                         visit(child)
 
         visit(report.get('overall', {}))

@@ -18,13 +18,16 @@ FIELDS = ('win_probability', 'draw_probability', 'loss_probability', 'unresolved
 
 def sharpness(win: float, draw: float, loss: float) -> float:
     """Variance of a 1 / 0.5 / 0 game score, scaled to its maximum of 100."""
-    if any(not math.isfinite(p) or not 0 <= p <= 1 for p in (win, draw, loss)) or not math.isclose(
-        win + draw + loss, 1.0, abs_tol=1e-9
+    if (
+        not (math.isfinite(win) and 0.0 <= win <= 1.0)
+        or not (math.isfinite(draw) and 0.0 <= draw <= 1.0)
+        or not (math.isfinite(loss) and 0.0 <= loss <= 1.0)
+        or abs(win + draw + loss - 1.0) > 1e-9
     ):
         raise ValueError('Sharpness requires a complete normalized WDL distribution')
     # Equivalent to 400 * (win + draw / 4 - (win + draw / 2) ** 2),
     # but avoids cancellation near certain outcomes.
-    return min(100.0, 100 * (4 * win * loss + draw * (win + loss)))
+    return min(100.0, 100.0 * (4.0 * win * loss + draw * (win + loss)))
 
 
 def sharpness_bounds(win: float, draw: float, loss: float, unresolved: float) -> list[float]:
@@ -64,18 +67,34 @@ def stopping_wdl(counts: Sequence[int], color: bool, fixed: float | None = None)
 
 
 def summarize(distribution: Iterable[float]) -> JsonObject:
-    distribution = list(map(float, distribution))
-    total = sum(distribution)
-    if any(not math.isfinite(p) or p < 0 or p > 1 + 1e-9 for p in distribution) or not math.isclose(
-        total, 1.0, abs_tol=1e-9
+    raw = tuple(distribution)
+    if len(raw) != 4:
+        raise AssertionError('Recursive WDL probability conservation failed')
+    w = float(raw[0])
+    d = float(raw[1])
+    lo = float(raw[2])
+    u = float(raw[3])
+    total = w + d + lo + u
+    if (
+        not (math.isfinite(w) and 0.0 <= w <= 1.0 + 1e-9)
+        or not (math.isfinite(d) and 0.0 <= d <= 1.0 + 1e-9)
+        or not (math.isfinite(lo) and 0.0 <= lo <= 1.0 + 1e-9)
+        or not (math.isfinite(u) and 0.0 <= u <= 1.0 + 1e-9)
+        or abs(total - 1.0) > 1e-9
     ):
         raise AssertionError('Recursive WDL probability conservation failed')
     # Correct only floating-point accumulation error, including unresolved mass.
-    win, draw, loss, unresolved = (p / total for p in distribution)
-    result: JsonObject = dict(zip(FIELDS, (win, draw, loss, unresolved)))
-    result['resolved_score'] = win + draw / 2
-    result['sharpness'] = sharpness(win, draw, loss) if unresolved == 0 else None
-    if unresolved > 0:
+    inv = 1.0 / total
+    win, draw, loss, unresolved = w * inv, d * inv, lo * inv, u * inv
+    result: JsonObject = {
+        'win_probability': win,
+        'draw_probability': draw,
+        'loss_probability': loss,
+        'unresolved_probability': unresolved,
+        'resolved_score': win + draw * 0.5,
+        'sharpness': min(100.0, 100.0 * (4.0 * win * loss + draw * (win + loss))) if unresolved == 0.0 else None,
+    }
+    if unresolved > 0.0:
         result['sharpness_bounds'] = sharpness_bounds(win, draw, loss, unresolved)
     return result
 

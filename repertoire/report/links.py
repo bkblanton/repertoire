@@ -6,8 +6,7 @@ from functools import lru_cache
 from typing import Self, cast
 from urllib.parse import quote
 
-import chess
-
+from ..board_cache import STARTING_POSITION, board_snapshot, canonical, child_position, san, turn
 from ..schema import JsonObject, Position
 from .bundle import Bundle, scope_by_id
 from .format import escape, line, percentage, plies
@@ -15,22 +14,34 @@ from .markdown import SourceCell
 
 LICHESS_ANALYSIS = 'https://lichess.org/analysis/standard/'
 LICHESS_PGN = 'https://lichess.org/analysis/pgn/'
+_MOVE_NUM_RE = re.compile(r'^\d+\.(\.\.)?')
 
 
-@lru_cache(maxsize=4096)
-def route_moves(route: str, position: Position) -> tuple[str, ...] | None:
-    """SAN moves of a route from the standard start, only when they legally reach the exact board."""
-    tokens = tuple(re.sub(r'^\d+\.(\.\.)?', '', t) for t in route.split())
-    if not tokens or route.strip() == '(PGN root)':
-        return None
-    board = chess.Board()
+@lru_cache(maxsize=65536)
+def _san_child(position: Position, move_san: str) -> Position | None:
+    board = board_snapshot(position)
     try:
-        for san in tokens:
-            board.push_san(san)
+        board.push_san(move_san)
     except ValueError:
         return None
-    reached = board.fen(en_passant='legal').split()[:4]
-    return tokens if reached == position.split()[:4] else None
+    return canonical(board)
+
+
+@lru_cache(maxsize=32768)
+def route_moves(route: str, position: Position) -> tuple[str, ...] | None:
+    """SAN moves of a route from the standard start, only when they legally reach the exact board."""
+    if not route or route.strip() == '(PGN root)':
+        return None
+    tokens = tuple(_MOVE_NUM_RE.sub('', t) for t in route.split())
+    if not tokens:
+        return None
+    current: Position | None = STARTING_POSITION
+    for move_san in tokens:
+        current = _san_child(cast(Position, current), move_san)
+        if current is None:
+            return None
+    target = ' '.join(position.split()[:4]) if position.count(' ') > 3 else position
+    return tokens if current == target else None
 
 
 def analysis_url(position: Position, route: str = '', color: str | None = None) -> str:
@@ -92,12 +103,20 @@ class Chapters:
         route = self.move_route(row)
         target = row.get('target')
         if not target and row.get('position') and row.get('move_san'):
-            try:
-                board = chess.Board(cast(Position, row['position']) + ' 0 1')
-                board.push_san(row['move_san'])
-                target = ' '.join(board.fen(en_passant='legal').split()[:4])
-            except ValueError:
-                target = None
+            pos = cast(Position, row['position'])
+            uci = row.get('move')
+            if isinstance(uci, str):
+                try:
+                    target = child_position(pos, uci)
+                except ValueError:
+                    target = None
+            if not target:
+                try:
+                    board = board_snapshot(pos)
+                    board.push_san(row['move_san'])
+                    target = canonical(board)
+                except ValueError:
+                    target = None
         if target:
             return linked_line(route, target, self.color)
         text = line(route)
@@ -129,11 +148,11 @@ class Chapters:
         parent = canonical(row.get('parent_position') or (row.get('position') if move else None))
         if parent and move:
             try:
-                board = chess.Board(parent + ' 0 1')
-                board.push_uci(move)
+                position = child_position(parent, move)
             except ValueError:
                 return 'unavailable'
-            position = ' '.join(board.fen(en_passant='legal').split()[:4])
+            if position is None:
+                return 'unavailable'
         named = self.openings.get('positions', {}).get(position, {}).get('exact_name')
         if named:
             source = dict(id=named, share=1.0)
@@ -213,11 +232,15 @@ def bundle_refs(bundle: Bundle) -> Chapters:
 def exit_reply(stop: JsonObject, parent_route: str, color: str | None = None) -> str:
     """Linked reply label numbered from the parent board's shared route."""
     try:
-        board = chess.Board(stop['parent_position'] + ' 0 1')
-        san = board.san(chess.Move.from_uci(stop['move']))
-    except (TypeError, ValueError, KeyError):
+        parent = stop['parent_position']
+        move = stop['move']
+        if not isinstance(parent, str) or not isinstance(move, str):
+            raise TypeError('Invalid stop move')
+        move_san = san(parent, move)
+        white = turn(parent)
+    except (TypeError, ValueError, KeyError, IndexError):
         return line(stop['line'].split()[-1]) if stop.get('line') else 'other'
     number = plies(parent_route) // 2 + 1
-    token = f'{number}.{san}' if board.turn else f'{number}...{san}'
+    token = f'{number}.{move_san}' if white else f'{number}...{move_san}'
     route = token if plies(parent_route) == 0 else f'{parent_route} {token}'
     return f'[{line(token)}]({analysis_url(stop["position"], route, color)})'

@@ -28,7 +28,7 @@ from typing import Any, TypedDict
 import chess
 import zstandard
 
-from .board_cache import canonical, children
+from .board_cache import cached_children, canonical, children
 from .board_cache import position_of as node_position
 from .context import DEFAULT_CACHE, AnalysisContext
 from .eval_index import DEFAULT_BUCKETS, EvalIndex, build_index, index_path_for
@@ -419,6 +419,9 @@ def frequencies(analysis: AnalysisContext, cache: str | Path) -> tuple[dict[Posi
 
 def successors(position: Position) -> list[Position]:
     """Positions one legal move away, without filling the analysis caches with thousands of boards."""
+    cached = cached_children(position)
+    if cached is not None:
+        return list(cached.values())
     board = chess.Board(position + ' 0 1')
     result = []
     for move in board.legal_moves:

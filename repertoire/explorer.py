@@ -11,10 +11,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import chess
 import httpx
+import orjson
 
 from .board_cache import children
 from .schema import JsonObject, Position
@@ -209,10 +210,12 @@ def apply_token_file(parser: ArgumentParser, args: Namespace) -> None:
 
 
 def counts(row: Mapping[str, Any]) -> list[int]:
-    result = [row.get(k) for k in ("white", "draws", "black")]
-    if any(type(v) is not int or v < 0 for v in result):
+    w = row.get("white")
+    d = row.get("draws")
+    b = row.get("black")
+    if type(w) is not int or type(d) is not int or type(b) is not int or w < 0 or d < 0 or b < 0:
         raise ValueError("Missing, negative, or noninteger Explorer result counts")
-    return cast(list[int], result)
+    return [w, d, b]
 
 
 def validate(data: JsonObject, position: Position) -> list[int]:
@@ -307,7 +310,7 @@ class Explorer:
             return data
         if path.exists() and not self.refresh:
             raw = path.read_bytes()
-            entry = json.loads(raw)
+            entry = orjson.loads(raw)
             if entry["identity"] != identity:
                 raise ValueError("Cache identity mismatch")
             residual = validate(entry["data"], position)

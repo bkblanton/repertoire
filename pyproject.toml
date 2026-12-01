@@ -16,7 +16,9 @@ classifiers = [
 dependencies = [
     "httpx>=0.28.1",
     "numpy>=2.5.3",
+    "orjson>=3.13.0",
     "python-chess>=1.999",
+    "scipy>=1.18.1",
     "zstandard>=0.25.0",
 ]
 

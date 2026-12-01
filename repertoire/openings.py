@@ -4,13 +4,13 @@ import math
 from collections import defaultdict, deque
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import numpy as np
 
 from .board_cache import STARTING_POSITION, fen_number, position_of, route_line
 from .context import DEFAULT_CACHE, AnalysisContext, selected_policy, stage_main
-from .evaluate import Route, Weights, by_position
+from .evaluate import Route, Weights, better_route, by_position
 from .gaps import distribution as gap_distribution
 from .graph import Graph
 from .model import score
@@ -129,38 +129,83 @@ def name_flow(
     *,
     initial: Mapping[Position, Mapping[str | None, float]] | None = None,
     stop_at: Iterable[Position] = (),
+    only_reaching: bool = False,
 ) -> dict[Position, dict[str | None, float]]:
     """Preserve the last exact name separately on each incoming probability flow, per position.
 
     Flows run over the scorer's nodes; the occurrences of a position inside a repetition loop are added up.
+    With `only_reaching` and non-empty `stop_at`, nodes that cannot reach `stop_at` and unprepared deviations
+    outside `stop_at` are skipped.
     """
     evaluator.evaluate(roots)
-    flows: defaultdict[Position, defaultdict[str | None, float]] = defaultdict(lambda: defaultdict(float))
+    flows: dict[Position, dict[str | None, float]] = {}
     stop_at = set(stop_at)
-    incoming: Any
     for k, weight in evaluator.entry_nodes(roots).items():
         if weight:
             position = position_of(k)
             incoming = {exact[position]: 1.0} if position in exact else (initial or {}).get(position, {None: 1.0})
             if not math.isclose(sum(incoming.values()), 1.0, abs_tol=1e-10):
                 raise AssertionError('Initial opening name weights are not normalized')
+            dst = flows.setdefault(k, {})
             for identity, share in incoming.items():
-                flows[k][identity] += weight * share
+                dst[identity] = dst.get(identity, 0.0) + weight * share
+    reaches_stop: set[Position] | None = None
+    include_deviations = True
+    if only_reaching and stop_at:
+        graph_nodes = evaluator.graph.nodes
+        include_deviations = not stop_at.issubset(graph_nodes)
+        reaches_stop = set()
+        for k in evaluator.values:
+            if position_of(k) in stop_at or any(e.target in reaches_stop for e in evaluator.edges[k]):
+                reaches_stop.add(k)
+            elif include_deviations:
+                pos = position_of(k)
+                after = evaluator.facts[pos]['after']
+                if any(kind == 'deviation' and after[move][0] in stop_at for move, _, kind, _, _ in evaluator.stops[k]):
+                    reaches_stop.add(k)
     for k in reversed(evaluator.values):
-        if position_of(k) in stop_at:
+        src = flows.get(k)
+        if not src:
             continue
-        incoming = list(flows[k].items())
-        for identity, mass in incoming:
-            for _, p, target in evaluator.edges[k]:
-                flows[target][exact.get(position_of(target), identity)] += mass * p
-            for move, p, kind, _, _ in evaluator.stops[k]:
-                if kind == 'deviation':
-                    target = evaluator.facts[position_of(k)]['after'][move][0]
-                    flows[target][exact.get(target, identity)] += mass * p
+        pos = position_of(k)
+        if stop_at and pos in stop_at:
+            continue
+        if reaches_stop is not None and k not in reaches_stop:
+            continue
+        total_mass = sum(src.values())
+        items = list(src.items())
+        for _, p, target in evaluator.edges[k]:
+            if reaches_stop is not None and target not in reaches_stop:
+                continue
+            dst = flows.setdefault(target, {})
+            target_exact = exact.get(position_of(target))
+            if target_exact is not None:
+                dst[target_exact] = dst.get(target_exact, 0.0) + total_mass * p
+            else:
+                for identity, mass in items:
+                    dst[identity] = dst.get(identity, 0.0) + mass * p
+        if include_deviations:
+            stops = evaluator.stops[k]
+            if stops:
+                after = evaluator.facts[pos]['after']
+                for move, p, kind, _, _ in stops:
+                    if kind == 'deviation':
+                        target = after[move][0]
+                        if reaches_stop is not None and target not in stop_at:
+                            continue
+                        dst = flows.setdefault(target, {})
+                        target_exact = exact.get(target)
+                        if target_exact is not None:
+                            dst[target_exact] = dst.get(target_exact, 0.0) + total_mass * p
+                        else:
+                            for identity, mass in items:
+                                dst[identity] = dst.get(identity, 0.0) + mass * p
     if not stop_at:
         reach = evaluator.reaches(roots)
         for k, mass in reach.items():
-            if not math.isclose(sum(flows[k].values()), mass, abs_tol=1e-10):
+            values = flows.get(k)
+            flow_total = sum(values.values()) if values else 0.0
+            if not math.isclose(flow_total, mass, abs_tol=1e-10):
                 raise AssertionError('Opening name flow did not reproduce canonical position reach')
     result: dict[Position, dict[str | None, float]] = {}
     for k, values in flows.items():
@@ -401,7 +446,7 @@ def chapter_sources(
             scopes.append(scope)
             continue
         evaluator = evaluators(chapter['id'])
-        entry_flow = name_flow(evaluator, manifest['root_weights'], exact, stop_at=starts)
+        entry_flow = name_flow(evaluator, manifest['root_weights'], exact, stop_at=starts, only_reaching=True)
         if entry_flows is not None:
             entry_flows[chapter['id']] = entry_flow
         initial: dict[Position, dict[str | None, float]] = {}
@@ -454,8 +499,9 @@ def first_entries(
     evaluator: Evaluator, roots: Weights, region: Collection[Position]
 ) -> tuple[list[JsonObject], float, float]:
     """Absorb on first membership, including cached unprepared reply boards."""
-    incoming = evaluator.reaches(roots, stop_at=region)
-    best = evaluator.routes(roots, stop_at=region, replies=True)
+    region_set = set(region)
+    incoming = evaluator.reaches(roots, stop_at=region_set)
+    best = evaluator.routes(roots, stop_at=region_set)
     entries: list[JsonObject]
     entries, missed = [], 0.0
     for node in reversed(evaluator.values):
@@ -463,7 +509,7 @@ def first_entries(
         if not mass:
             continue
         k = position_of(node)
-        if k in region:
+        if k in region_set:
             entries.append(
                 dict(
                     position=k,
@@ -473,31 +519,41 @@ def first_entries(
                     move=None,
                     sample=None,
                     fixed=None,
-                    witness=best[node],
                 )
             )
             continue
-        for move, p, kind, sample, fixed in evaluator.stops[node]:
-            target = evaluator.facts[k]['after'][move][0] if kind == 'deviation' else None
-            if target in region:
+        stops = evaluator.stops[node]
+        if not stops:
+            continue
+        after = evaluator.facts[k]['after']
+        prob, root, moves = best[node]
+        for move, p, kind, sample, fixed in stops:
+            target = after[move][0] if kind == 'deviation' else None
+            if target in region_set:
+                target_pos = cast(Position, target)
+                candidate: Route = (prob * p, root, (*moves, cast(str, move)))
+                if target_pos not in best or better_route(candidate, best[target_pos]):
+                    best[target_pos] = candidate
                 entries.append(
                     dict(
-                        position=target,
-                        node=target,
+                        position=target_pos,
+                        node=target_pos,
                         mass=mass * p,
                         parent=k,
                         move=move,
                         sample=sample,
                         fixed=fixed,
-                        witness=best[cast(Position, target)],
                     )
                 )
             else:
                 missed += mass * p
+    for entry in entries:
+        entry['witness'] = best[entry['node']]
     total = sum(r['mass'] for r in entries)
     if not math.isclose(total + missed, sum(roots.values()), abs_tol=1e-10):
         raise AssertionError('Opening first-entry probability is not conserved')
-    _, initial = rating_entries(evaluator, roots, {r['position'] for r in entries if r['parent'] is None})
+    regular_positions = {r['position'] for r in entries if r['parent'] is None}
+    _, initial = rating_entries(evaluator, roots, regular_positions) if regular_positions else ({}, {})
     for entry in entries:
         k, parent = entry['position'], entry['parent']
         if parent is not None:
