@@ -381,16 +381,16 @@ def test_move_selection_policy_and_config_changes(tmp_path, monkeypatch):
     )
     run()
 
-    # Add a higher-scoring side variation 3.Bc4 in Open Games and change coverage_goal + chapter_order.
+    # Add a higher-scoring side variation 3.Bc4 in Open Games and change move_budget + chapter_order.
     competing_white = BASE_WHITE.replace('3. Bb5 *', '3. Bb5 (3. Bc4) *')
     _cache_all(cache, competing_white, tables=BASE_TABLES)
     white.write_text(competing_white, encoding='utf-8')
-    wcfg.write_text(json.dumps({'policy': {}, 'coverage_goal': 100, 'chapter_order': 'opening'}), encoding='utf-8')
+    wcfg.write_text(json.dumps({'policy': {}, 'move_budget': 100, 'chapter_order': 'opening'}), encoding='utf-8')
     run()
 
     diff = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
     w = diff['colors']['white']
-    assert any(c['key'] == 'coverage_goal' and c['old'] == 300 and c['new'] == 100 for c in w['config'])
+    assert any(c['key'] == 'move_budget' and c['old'] == 250 and c['new'] == 100 for c in w['config'])
     assert any(c['key'] == 'chapter_order' and c['old'] == 'study' and c['new'] == 'opening' for c in w['config'])
     assert len(w['played_moves']) == 1
     pm = w['played_moves'][0]
@@ -401,7 +401,7 @@ def test_move_selection_policy_and_config_changes(tmp_path, monkeypatch):
     md = (tmp_path / 'changes.md').read_text(encoding='utf-8')
     assert '### Move selection and alternatives' in md
     assert 'Competing alternative won' in md
-    assert '1 in 300 games → 1 in 100 games' in md
+    assert '250 moves → 100 moves' in md
     check_links(tmp_path)
 
     # Override the competing position explicitly back to 3.Bb5 via config policy.
@@ -409,7 +409,7 @@ def test_move_selection_policy_and_config_changes(tmp_path, monkeypatch):
         json.dumps(
             {
                 'policy': {position('e4 e5 Nf3 Nc6'): 'f1b5'},
-                'coverage_goal': 100,
+                'move_budget': 100,
                 'chapter_order': 'opening',
             }
         ),

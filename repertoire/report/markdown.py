@@ -116,7 +116,7 @@ TEXT_COLUMNS = (
     'Scope',
     'Notes',
     'Shift',
-    'Why kept',
+    'Move budget',
     'Refutation',
     'Best reply',
     'Critical reply',

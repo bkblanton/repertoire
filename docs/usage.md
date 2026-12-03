@@ -210,33 +210,32 @@ In a full repertoire this places each chapter where it starts to differ from the
 
 - `exclude` leaves lines out of the repertoire. An entry is a chapter ID, to drop the whole chapter, or a `chapter-id:canonical-FEN:uci` string, to drop one move and everything after it from that chapter.
 - `root_weights` maps the starting positions of custom-FEN chapters to weights that sum to one, so chapters with no connecting route get absolute reach probabilities.
-- `coverage_goal` is N in "1 in N games", the [coverage goal](#coverage-goal-and-trimmed-pgn) for the trimmed PGN. It defaults to 300 and never changes a score.
-- `critical_coverage` keeps critical lines below the reach goal in the trimmed PGN when engine evaluations are present. Set it to `false` to trim purely by reach (or `repertoire coverage --no-critical`), or give an object overriding any threshold (`enabled`, `min_reach_goal`, `only_move_gap_pp`, `only_move_risk_pp`, `engine_vs_db_pp`, `own_move_loss_pp`, `max_own_loss_pp`, `refutation_min_reach_goal`). Never changes any score.
-- `keep` is a list of canonical FEN strings or `{"path": [...]}` move sequences to pin in the trimmed PGN alongside positions meeting `coverage_goal`. Never changes any score.
+- `move_budget` is the maximum number of memorized moves to keep in the trimmed PGN (see [Move budget and trimmed PGN](#move-budget-and-trimmed-pgn)). It defaults to 250 and never changes a score.
+- `keep` is a list of canonical FEN strings or `{"path": [...]}` move sequences to pin in the trimmed PGN regardless of `move_budget`. Never changes any score.
 - `trimmed_pgn_notations` is a boolean (default `false`). When `true` and engine evaluations are imported, the trimmed PGN writer automatically adds, updates or removes move evaluation NAGs (`!`, `!?`, `?!`, `?`, `??`, i.e. `$1`, `$5`, `$6`, `$2`, `$4`) on kept moves using the same criteria as the Engine View audit, while keeping positional NAGs (such as `$14`), manual `!?` on non-mistakes, and unverified `!` annotations intact. Never changes any score.
-- `chapter_order` orders chapters in the reports and the trimmed PGN. `"study"` (the default) keeps your study or PGN order. `"opening"` anchors each chapter at the deepest position that strictly more than half of the games entering the chapter pass through (so a minor alternative entry does not pull a chapter out of its sub-opening, while a broad sidelines chapter with no majority branch stays at its split rather than being filed under a small plurality), then orders branches recursively by the union first-entry reach of all entries of the chapters in each branch, without double-counting overlapping chapters. Like `coverage_goal`, it never changes a score or move selection.
+- `chapter_order` orders chapters in the reports and the trimmed PGN. `"study"` (the default) keeps your study or PGN order. `"opening"` anchors each chapter at the deepest position that strictly more than half of the games entering the chapter pass through (so a minor alternative entry does not pull a chapter out of its sub-opening, while a broad sidelines chapter with no majority branch stays at its split rather than being filed under a small plurality), then orders branches recursively by the union first-entry reach of all entries of the chapters in each branch, without double-counting overlapping chapters. Like `move_budget`, it never changes a score or move selection.
 
 A line that returns to an earlier position, such as 2...Qf6 3.Nd5 Qd8 4.Nc3 in the Vienna, needs no exclusion: the game is followed until a position occurs for the third time, which is scored as a draw (see [Repetitions](design.md#repetitions)).
 
-## Coverage goal and trimmed PGN
+## Move budget and trimmed PGN
 
-A deep repertoire has lines that come up so rarely they are not worth memorizing. A **coverage goal** of 1 in N games keeps your moves only where games reach the position at least once in N games, and leaves rarer positions to the database. Set it per color with `coverage_goal` in `configs/white.json` and `configs/black.json`; without one it is 1 in 300 games:
+A deep repertoire has lines that earn very little score for the moves they ask you to memorize. A **move budget** of M moves trims the repertoire to maximize expected score within that budget by iteratively cutting the removable own-turn position (with every move reachable only through it) that loses the fewest expected posterior score points per memorized move. Set it per color with `move_budget` in `configs/white.json` and `configs/black.json`; without one it defaults to 250 moves:
 
 ```json
-{"policy": {}, "coverage_goal": 300}
+{"policy": {}, "move_budget": 250}
 ```
 
 Every build then writes:
 
-- **A trimmed PGN** for each color, `reports/trimmed/white-1-in-300.pgn` and `black-1-in-300.pgn`, ready to import into a trainer such as ChessTempo. It is made from your exported study: the same chapters, headers, comments, arrows and annotations, with the rare lines cut. When [engine evaluations](#engine-evaluations) are available, critical lines below the goal (only-move cliffs, large engine-vs-database collapses, and prepared refutations of inaccurate moves) plus any positions pinned in `keep` are preserved along their routes. With `trimmed_pgn_notations` enabled (or `repertoire coverage --notations`), missing or inaccurate move evaluation NAGs (`!`, `!?`, `?!`, `?`, `??`) are updated automatically on kept moves while leaving positional NAGs, manual `!?` on non-mistakes, and unverified `!` untouched. It holds only the moves you play, so alternatives that lost are left out, and chapters that add nothing to the chapters before them are skipped. A line recorded only below a cut position is placed under a move order that still reaches it, so no kept move is lost. The build checks that the PGN, read back, gives exactly the trimmed repertoire.
-- **A coverage section** in the full report, with a line in the summary: how many moves you keep, how often games leave preparation earlier, and your score at goals from 1 in 100 to 1 in 1,000 games and with every line (plus a `1 in N + critical` row and table of protected moves when criticality protection or pins keep extra lines), then the positions your goal cuts with what each costs. See [Coverage goal](metrics.md#coverage-goal).
+- **A trimmed PGN** for each color, `reports/trimmed/white-250-moves.pgn` and `black-250-moves.pgn`, ready to import into a trainer such as ChessTempo. It is made from your exported study: the same chapters, headers, comments, arrows and annotations, with the lowest-value lines cut. Any positions pinned in `keep` are preserved along their routes. With `trimmed_pgn_notations` enabled (or `repertoire budget --notations`), missing or inaccurate move evaluation NAGs (`!`, `!?`, `?!`, `?`, `??`) are updated automatically on kept moves while leaving positional NAGs, manual `!?` on non-mistakes, and unverified `!` untouched. It holds only the moves you play, so alternatives that lost are left out, and chapters that add nothing to the chapters before them are skipped. A line recorded only below a cut position is placed under a move order that still reaches it, so no kept move is lost. The build checks that the PGN, read back, gives exactly the trimmed repertoire.
+- **A move budget section** in the full report, with a line in the summary: how many moves you keep, how often games leave preparation earlier, your score, and the marginal value in pp/move across budgets from 100 to 600 moves and with every line, then the positions your budget cuts with each cut's cost and cost per move, plus a chapter breakdown with overall impact. See [Move budget](metrics.md#move-budget).
 
-Nothing is thrown away. Your studies and `studies/*.pgn` are only read, the trimmed PGN is a separate file, and every other score and report section still uses the full repertoire. The goal is not an input to any score, so changing it reruns only the coverage step and the reports. A trimmed PGN from an earlier goal is removed when the goal changes. If you import into a trainer again after changing the goal, check whether it replaces your existing repertoire or adds to it; moving to a stricter goal may need an empty repertoire there.
+Nothing is thrown away. Your studies and `studies/*.pgn` are only read, the trimmed PGN is a separate file, and every other score and report section still uses the full repertoire. The budget is not an input to any score, so changing it reruns only the budget step and the reports. A trimmed PGN from an earlier budget is removed when the budget changes. If you import into a trainer again after changing the budget, check whether it replaces your existing repertoire or adds to it; moving to a tighter budget may need an empty repertoire there.
 
-To try another goal without changing your configuration, run the stage on the saved scores:
+To try another budget without changing your configuration, run the stage on the saved scores:
 
 ```sh
-uv run repertoire coverage reports/data/white.json --goal 500
+uv run repertoire budget reports/data/white.json --budget 300
 ```
 
 ## Comparing alternative preparation
@@ -350,7 +349,7 @@ These read saved scores and the cache and refresh the reports when they finish. 
 | `openings` | `<color>.openings.json` | |
 | `insights` | `<color>.insights.json` | Needs preparation, character, vulnerabilities and openings. |
 | `engine` | `<color>.engine.json` | Needs vulnerabilities and preparation; reads the [evaluation store](#engine-evaluations). |
-| `coverage` | `<color>.coverage.json` | Also writes the trimmed PGN in `reports/trimmed/`. `--goal N` overrides `coverage_goal`, `--chapter-order` overrides `chapter_order`, `--no-critical` disables critical-line protection, and `--notations` / `--no-notations` toggles engine move NAGs on the trimmed PGN. |
+| `budget` | `<color>.budget.json` | Also writes the trimmed PGN in `reports/trimmed/`. `--budget N` overrides `move_budget`, `--chapter-order` overrides `chapter_order`, and `--notations` / `--no-notations` toggles engine move NAGs on the trimmed PGN. |
 | `correlations` | `prepared-depth-gain-correlation.json` | Needs vulnerabilities. |
 | `rating-correlations` | `opponent-rating-score-correlation.json` | Needs ratings and vulnerabilities. Also writes `reports/comparisons/opponent-rating-score.md`. |
 

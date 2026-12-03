@@ -344,56 +344,36 @@ def own_turn(node: ModelNode) -> bool:
     )
 
 
-def coverage(
+def trimmed_reach(
     model: Model,
     order: list[Position],
     sampled: Sampled,
     roots: Weights,
-    threshold: float,
-    keep: Collection[Position] = (),
-) -> tuple[dict[Position, float], set[Position], set[Position]]:
-    """Reach under a coverage goal: games continue only through positions that come up often enough.
+    cut: Collection[Position] = (),
+) -> tuple[dict[Position, float], set[Position]]:
+    """Reach through non-cut nodes, stopping flow at `cut`, plus nodes reachable only through missing reply tables.
 
-    Every node where you are to move, prepared or a theory leaf, is kept when the probability arriving at it through
-    kept nodes is at least `threshold` (or its position is in `keep`), and cut otherwise; flow stops at cut nodes.
-    Deciding parents first means every kept node is reached that often in the trimmed repertoire itself, so nothing
-    kept relies on a cut route. Roots and finished games are never cut. Nodes reachable only through a missing reply
-    table have unknown reach and are kept. Inside a repetition loop a position is kept or cut as a whole: kept if
-    any occurrence is.
-
-    Returns the probability arriving at each node, the cut nodes and the nodes of unknown reach.
+    At every node in `cut`, the returned reach holds the incoming probability arriving from kept parents (which
+    leaves preparation early). Nodes reached through an `unresolved_distribution` branch are collected in
+    `unknown`, propagating downstream through kept nodes.
     """
-    forced: set[Position] = {position_of(k) for k in keep}
-    while True:
-        mass = dict.fromkeys(order, 0.0)
-        for k, weight in roots.items():
-            mass[k] += weight
-        cut: set[Position] = set()
-        unknown: set[Position] = set()
-        for k in reversed(order):
-            node = model[k]
-            if (
-                own_turn(node)
-                and k not in roots
-                and k not in unknown
-                and position_of(k) not in forced
-                and mass[k] < threshold
-            ):
-                cut.add(k)
-                continue
-            for b, (p, _) in zip(node.branches, sampled[k]):
-                if b.target is not None:
-                    mass[b.target] += mass[k] * p
-            if k in unknown:
-                unknown.update(b.target for b in node.branches if b.target is not None)
-            if k in unknown or (node.branches[0].kind == "unresolved_distribution" and mass[k] > 0):
-                unknown.update(node.potential_targets)
-        # Only occurrences games arrive at keep a position.
-        kept = {position_of(k) for k in order if k not in cut and mass[k] > 0}
-        mixed = {position_of(k) for k in cut} & kept - forced
-        if not mixed:
-            return mass, cut, unknown
-        forced |= mixed
+    cut_set = set(cut)
+    mass = dict.fromkeys(order, 0.0)
+    for k, weight in roots.items():
+        mass[k] += weight
+    unknown: set[Position] = set()
+    for k in reversed(order):
+        if k in cut_set:
+            continue
+        node = model[k]
+        for b, (p, _) in zip(node.branches, sampled[k]):
+            if b.target is not None:
+                mass[b.target] += mass[k] * p
+        if k in unknown:
+            unknown.update(b.target for b in node.branches if b.target is not None and b.target not in cut_set)
+        if k in unknown or (node.branches[0].kind == "unresolved_distribution" and mass[k] > 0):
+            unknown.update(t for t in node.potential_targets if t not in cut_set)
+    return mass, unknown
 
 
 def by_position(values: Mapping[Position, float]) -> dict[Position, float]:

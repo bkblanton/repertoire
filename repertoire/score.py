@@ -154,14 +154,12 @@ class Plan:
 
 
 CONFIG = "configs/{}.json"
-# The coverage goal, chapter order, critical coverage rules and pinned lines never change a score
-# (coverage.py, chapter_order.py).
-COVERAGE_KEY = "coverage_goal"
+# The move budget, chapter order, pinned lines and PGN notations never change a score (budget.py, chapter_order.py).
+MOVE_BUDGET_KEY = "move_budget"
 CHAPTER_ORDER_KEY = "chapter_order"
-CRITICAL_COVERAGE_KEY = "critical_coverage"
 KEEP_KEY = "keep"
 TRIMMED_PGN_NOTATIONS_KEY = "trimmed_pgn_notations"
-UNSCORED_KEYS = (COVERAGE_KEY, CHAPTER_ORDER_KEY, CRITICAL_COVERAGE_KEY, KEEP_KEY, TRIMMED_PGN_NOTATIONS_KEY)
+UNSCORED_KEYS = (MOVE_BUDGET_KEY, CHAPTER_ORDER_KEY, KEEP_KEY, TRIMMED_PGN_NOTATIONS_KEY)
 
 
 def load_config(path: str | Path | None) -> JsonObject:
@@ -169,7 +167,7 @@ def load_config(path: str | Path | None) -> JsonObject:
 
 
 def scored_configuration(config: JsonObject) -> JsonObject:
-    """The configuration a score depends on: everything but the coverage goal and chapter order."""
+    """The configuration a score depends on: everything but the move budget, chapter order, pins and notations."""
     return {k: v for k, v in config.items() if k not in UNSCORED_KEYS}
 
 

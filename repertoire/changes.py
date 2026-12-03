@@ -18,9 +18,9 @@ import chess.pgn
 from . import SCHEMA_VERSION
 from .attribution import write_bytes, write_text
 from .board_cache import canonical, children, fen_number, fen_position, move_text, next_number, route_line, san, turn
+from .budget import budget_from_config
 from .chapter_order import DEFAULT_ORDER, saved_chapter_order
 from .context import selected_policy
-from .coverage import goal_from_config
 from .graph import chapter_ids, parse_games, read_games
 from .layout import data_json_bytes, report_directory
 from .schema import JsonObject, Position
@@ -28,7 +28,7 @@ from .score import load_config
 from .session import read_json_and_sha256
 from .status import Status
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 REPORT_VERSION = 1
 SNAPSHOT_NAME = '.build-snapshot.json'
 DATA_NAME = 'changes.json'
@@ -164,7 +164,7 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
     prefix = color[0].upper()
 
     character = _load_matching_companion(score_path, score, score_sha256, 'character')
-    coverage_data = _load_matching_companion(score_path, score, score_sha256, 'coverage')
+    budget_data = _load_matching_companion(score_path, score, score_sha256, 'budget')
     engine_data = _load_matching_companion(score_path, score, score_sha256, 'engine')
 
     char_scopes = _scope_map(character)
@@ -189,13 +189,13 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
     }
 
     study_ids = [c['id'] for c in score['chapters']]
-    order_mode, ordered_ids = saved_chapter_order(coverage_data, score['chapters'])
+    order_mode, ordered_ids = saved_chapter_order(budget_data, score['chapters'])
     report_ids = ordered_ids or list(study_ids)
     study_index = {cid: i for i, cid in enumerate(study_ids, 1)}
     report_index = {cid: i for i, cid in enumerate(report_ids, 1)}
 
     loaded_config = load_config(config_path) if config_path and Path(config_path).is_file() else {}
-    coverage_goal = coverage_data['goal'] if coverage_data else goal_from_config(loaded_config)
+    move_budget = budget_data['budget'] if budget_data else budget_from_config(loaded_config)
 
     # Selected own moves across the merged repertoire.
     policy = selected_policy(manifest)
@@ -303,15 +303,13 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
     overall_gap = char_overall.get('gap_coverage') or {}
     overall_reuse = char_overall.get('reuse') or {}
 
-    coverage_summary: JsonObject | None = None
-    if coverage_data:
-        row = (coverage_data.get('at_goal', {}).get('protected') or {}).get('row') or next(
-            (r for r in coverage_data.get('levels', []) if r.get('goal') == coverage_data['goal']), None
-        )
-        full = coverage_data.get('levels', [None])[-1]
+    budget_summary: JsonObject | None = None
+    if budget_data:
+        row = next((r for r in budget_data.get('levels', []) if r.get('budget') == budget_data['budget']), None)
+        full = budget_data.get('levels', [None])[-1]
         if row is not None and full is not None:
-            coverage_summary = dict(
-                goal=coverage_data['goal'],
+            budget_summary = dict(
+                budget=budget_data['budget'],
                 decisions=row['decisions'],
                 total_decisions=full['decisions'],
                 score=row['score'].get('raw_empirical_score'),
@@ -353,7 +351,7 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
             distinct_decisions=overall_reuse.get('reachable_distinct_decisions'),
             positions=manifest.get('positions'),
             chapters_count=len(score['chapters']),
-            coverage=coverage_summary,
+            budget=budget_summary,
             engine=engine_summary,
         ),
         chapter_order_mode=order_mode,
@@ -364,8 +362,7 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
         alternatives=alternatives,
         config=dict(
             chapter_order=order_mode,
-            coverage_goal=coverage_goal,
-            critical_coverage=loaded_config.get('critical_coverage'),
+            move_budget=move_budget,
             keep=loaded_config.get('keep'),
             trimmed_pgn_notations=bool(loaded_config.get('trimmed_pgn_notations', False)),
             policy=manifest['configuration'].get('policy', {}),
@@ -437,7 +434,7 @@ def source_hashes(
             pgn=digest_fn(pgns[color]),
             config=digest_fn(cfg) if cfg else None,
             character=digest_fn(path.with_suffix('.character.json')),
-            coverage=digest_fn(path.with_suffix('.coverage.json')),
+            budget=digest_fn(path.with_suffix('.budget.json')),
             engine=digest_fn(path.with_suffix('.engine.json')),
         )
     return result
@@ -859,12 +856,8 @@ def _diff_config(
                 new=new_cfg.get('chapter_order', DEFAULT_ORDER),
             )
         )
-    if old_cfg.get('coverage_goal') != new_cfg.get('coverage_goal'):
-        items.append(dict(key='coverage_goal', old=old_cfg.get('coverage_goal'), new=new_cfg.get('coverage_goal')))
-    if old_cfg.get('critical_coverage') != new_cfg.get('critical_coverage'):
-        items.append(
-            dict(key='critical_coverage', old=old_cfg.get('critical_coverage'), new=new_cfg.get('critical_coverage'))
-        )
+    if old_cfg.get('move_budget') != new_cfg.get('move_budget'):
+        items.append(dict(key='move_budget', old=old_cfg.get('move_budget'), new=new_cfg.get('move_budget')))
     if old_cfg.get('keep') != new_cfg.get('keep'):
         items.append(dict(key='keep', old=old_cfg.get('keep'), new=new_cfg.get('keep')))
     if old_cfg.get('trimmed_pgn_notations', False) != new_cfg.get('trimmed_pgn_notations', False):
@@ -945,17 +938,17 @@ def _overall_changed(old_o: JsonObject, new_o: JsonObject) -> bool:
         and old_o.get('chapters_count') == new_o.get('chapters_count')
     ):
         return True
-    oc, nc = old_o.get('coverage'), new_o.get('coverage')
-    if (oc is None) != (nc is None):
+    ob, nb = old_o.get('budget'), new_o.get('budget')
+    if (ob is None) != (nb is None):
         return True
-    if oc is not None and nc is not None:
+    if ob is not None and nb is not None:
         if not (
-            oc.get('goal') == nc.get('goal')
-            and oc.get('decisions') == nc.get('decisions')
-            and oc.get('total_decisions') == nc.get('total_decisions')
-            and _same_float(oc.get('score'), nc.get('score'))
-            and _same_bounds(oc.get('score_bounds'), nc.get('score_bounds'))
-            and _same_float(oc.get('leaving_earlier'), nc.get('leaving_earlier'))
+            ob.get('budget') == nb.get('budget')
+            and ob.get('decisions') == nb.get('decisions')
+            and ob.get('total_decisions') == nb.get('total_decisions')
+            and _same_float(ob.get('score'), nb.get('score'))
+            and _same_bounds(ob.get('score_bounds'), nb.get('score_bounds'))
+            and _same_float(ob.get('leaving_earlier'), nb.get('leaving_earlier'))
         ):
             return True
     return False

@@ -8,7 +8,7 @@ import httpx
 import pytest
 from helpers import cache_row, data, graph, position
 
-from repertoire import coverage
+from repertoire import budget
 from repertoire import score as cli
 from repertoire.character import analyze as character
 from repertoire.engine import analyze as engine
@@ -97,7 +97,7 @@ def _score_and_companions(
         ('engine', engine),
     ]:
         path.with_suffix(f'.{name}.json').write_text(json.dumps(fn(path, cache)))
-    coverage.run(path, cache)
+    budget.run(path, cache)
     return path, cache, json.loads(path.read_text(encoding='utf-8'))
 
 

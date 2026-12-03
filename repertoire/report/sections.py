@@ -740,143 +740,101 @@ def effort_section(
     return text
 
 
-def coverage_goal_label(goal: int | None) -> str:
-    return 'Every line' if goal is None else f'1 in {goal:,} games'
+def budget_label(budget: int | None) -> str:
+    return 'Every line' if budget is None else f'{budget:,} move{"s" if budget != 1 else ""}'
 
 
-def coverage_change(row: JsonObject) -> str:
+def budget_change(row: JsonObject) -> str:
     """A level's score change from the full repertoire, with its paired 95% interval."""
     change = bounded(row['change_pp'], row['change_bounds_pp'], lambda v: score_points(v, signed=True))
     return change + '<br>95%: ' + interval_cell(row.get('change_interval_pp'))
 
 
-def coverage_sentence(bundle: Bundle) -> str | None:
-    """The summary's line on the coverage goal and the trimmed PGN."""
-    data = bundle.get('coverage')
+def pp_per_move(value_pp: float | None) -> str:
+    """Display a marginal score value or cost per memorized move in pp/move."""
+    if value_pp is None:
+        return ''
+    text = weighted(value_pp, signed=True)
+    return text[:-1] + ' pp/move' if text.endswith('%') else text
+
+
+def budget_sentence(bundle: Bundle) -> str | None:
+    """The summary's line on the move budget and the trimmed PGN."""
+    data = bundle.get('budget')
     if not data:
         return None
     color = bundle['report']['color']
-    goal, path = data['goal'], data['at_goal']['pgn']['path']
-    protected = data['at_goal'].get('protected') or {}
-    added = protected.get('decisions_added', 0)
-    row = protected['row'] if added and protected.get('row') else next(r for r in data['levels'] if r['goal'] == goal)
+    budget_val, path = data['budget'], data['at_budget']['pgn']['path']
+    row = next(r for r in data['levels'] if r['budget'] == budget_val)
     full = data['levels'][-1]
-    detail = f' ({added:,} critical)' if added else ''
     return (
-        f'At your coverage goal of **1 in {goal:,} games**, you keep {row["decisions"]:,} of '
-        f'{full["decisions"]:,} moves{detail} and score {bounded_score(row["score"])} instead of '
+        f'At your move budget of **{budget_label(budget_val)}**, you keep {row["decisions"]:,} of '
+        f'{full["decisions"]:,} moves and score {bounded_score(row["score"])} instead of '
         f'{bounded_score(full["score"])}; {percentage(row["leaving_earlier"])} of games leave preparation earlier. '
-        f'[Coverage goal](#{color}-coverage) · [Trimmed PGN](@{path}).'
+        f'[Move budget](#{color}-budget) · [Trimmed PGN](@{path}).'
     )
 
 
-def _format_protection_reason(reason: JsonObject) -> str:
-    kind = reason['kind']
-    if kind == 'only_move':
-        return (
-            f"Only-move cliff (+{reason['gap_pp']:.1f} pp: "
-            f"{escape(reason['best_move_san'])} vs {escape(reason['second_move_san'])})"
-        )
-    if kind == 'engine_vs_db':
-        return (
-            f"Engine {percentage(reason['engine_score'])} vs DB {percentage(reason['database_score'])} "
-            f"(+{reason['engine_minus_db_pp']:.1f} pp)"
-        )
-    if kind == 'refutation':
-        return (
-            f"Refutation {escape(reason['refutation_san'])} after "
-            f"{escape(reason['own_move_san'])} (-{reason['own_loss_pp']:.1f} pp)"
-        )
-    if kind == 'pinned':
-        return 'Pinned in config'
-    return escape(kind)
-
-
-def coverage_section(
+def budget_section(
     bundle: Bundle, refs: Chapters, top: int, level: str = '###', anchor: str | None = None
 ) -> list[str]:
-    """How the repertoire scores when trimmed to each coverage goal, and what your own goal cuts."""
-    data = bundle.get('coverage')
+    """How the repertoire scores when trimmed to each move budget, and what your own budget cuts."""
+    data = bundle.get('budget')
     if not data:
         return []
-    goal, details = data['goal'], data['at_goal']
+    budget_val, details = data['budget'], data['at_budget']
     pgn = details['pgn']
     name = pgn['path'].rsplit('/', 1)[-1]
     levels = data['levels']
     total = levels[-1]['decisions']
-    protected = details.get('protected') or {}
-    added = protected.get('decisions_added', 0)
-    prow = protected.get('row') if added else None
+    pinned_positions = details.get('pinned') or []
 
-    goal_rows: list[list[Cell]] = []
+    budget_rows: list[list[Cell]] = []
     for r in levels:
-        if r['goal'] == goal and not prow:
-            label = f'**{coverage_goal_label(r["goal"])}** (your goal)'
-        else:
-            label = coverage_goal_label(r['goal'])
-        goal_rows.append(
+        label = (
+            f'**{budget_label(r["budget"])}** (your budget)' if r['budget'] == budget_val else budget_label(r['budget'])
+        )
+        budget_rows.append(
             [
                 label,
-                f'{r["decisions"]:,}' if r['goal'] is None else f'{r["decisions"]:,} of {total:,}',
+                f'{r["decisions"]:,}' if r['budget'] is None else f'{r["decisions"]:,} of {total:,}',
                 percentage(r['leaving_earlier']),
                 bounded_score(r['score']),
-                '' if r['goal'] is None else coverage_change(r),
+                '' if r['budget'] is None else budget_change(r),
+                '' if r['budget'] is None else pp_per_move(r.get('marginal_cost_pp')),
             ]
         )
-        if r['goal'] == goal and prow:
-            goal_rows.append(
-                [
-                    f'**1 in {goal:,} + critical** (your trimmed PGN)',
-                    f'{prow["decisions"]:,} of {total:,}',
-                    percentage(prow['leaving_earlier']),
-                    bounded_score(prow['score']),
-                    coverage_change(prow),
-                ]
-            )
 
-    protection_note = (
-        ' Engine-critical lines (only-move cliffs, high engine-vs-database gaps, and prepared refutations of '
-        'inaccurate moves) and pinned positions are kept alongside positions meeting the goal.'
-        if protected.get('enabled') or protected.get('pinned')
-        else ''
-    )
+    pin_note = ' Positions pinned in `keep` are always kept along their routes.' if pinned_positions else ''
     text = [
-        *section(f'{level} Coverage goal', anchor),
-        f'Your coverage goal is **1 in {goal:,} games**. The trimmed repertoire keeps your moves at the positions '
-        'games reach at least that often, counting only routes that stay in the trimmed repertoire, and leaves rarer '
-        'positions to the database: the reply into one becomes an unprepared reply.'
-        + protection_note
+        *section(f'{level} Move budget', anchor),
+        f'Your move budget is **{budget_label(budget_val)}**. Starting from the full repertoire, pruning repeatedly '
+        'cuts the removable line (together with every move reachable only through it) that loses the fewest expected '
+        'posterior score points per memorized move, leaving cut positions to the database as unprepared replies.'
+        + pin_note
         + f' The trimmed PGN, [{name}](@{pgn["path"]}), is ready to import into a trainer such as ChessTempo. '
-        'Your studies and every other section keep the full repertoire. Set the goal with `coverage_goal` in your '
-        f'configuration. {about("coverage")}.',
+        'Your studies and every other section keep the full repertoire. Set the budget with `move_budget` in your '
+        f'configuration. {about("budget")}.',
         '',
-        *table(['Coverage goal', 'Your moves', 'Games leaving prep earlier', 'Score', 'Change'], goal_rows),
+        *table(
+            ['Move budget', 'Your moves', 'Games leaving prep earlier', 'Score', 'Change', 'Marginal value'],
+            budget_rows,
+        ),
     ]
-    protected_positions = protected.get('positions') or []
-    if protected_positions:
-        ancestors = protected.get('ancestors_added', 0)
-        anc_note = (
-            f' (plus {ancestors:,} earlier route move{"s" if ancestors != 1 else ""} to reach them)'
-            if ancestors
-            else ''
-        )
+    if pinned_positions:
         text += [
-            f'**Critical moves kept below 1 in {goal:,} games**',
-            '',
-            f'{added:,} extra move{"s" if added != 1 else ""} kept beyond the reach cutoff: '
-            f'{len(protected_positions):,} triggered below{anc_note}.',
+            f'**Pinned lines kept in config ({len(pinned_positions):,})**',
             '',
             *table(
-                ['Line', 'Chapter source', 'Reach', 'Your move', 'Why kept'],
+                ['Line', 'Chapter source', 'Reach', 'Your move'],
                 [
                     [
                         refs.position_cell(item),
                         refs.sources(item),
                         reach_cell(item['reach']),
-                        escape(item['own_move_san']),
-                        '; '.join(_format_protection_reason(reason) for reason in item['reasons']),
+                        escape(item['own_move_san']) if item.get('own_move_san') else 'n/a',
                     ]
-                    for item in protected_positions
+                    for item in pinned_positions
                 ],
             ),
         ]
@@ -886,7 +844,7 @@ def coverage_section(
         exact = all(c['cost_pp'] is not None for c in cuts)
         dropped = sum(c['decisions_dropped'] for c in cuts)
         text += [
-            f'**Where preparation now ends at 1 in {goal:,} games**',
+            f'**Where preparation now ends at {budget_label(budget_val)}**',
             '',
             f'{len(cuts):,} positions are cut, dropping {dropped:,} of your moves for '
             + bounded(cost[0] if exact else None, cost, lambda v: weighted(v, signed=True))
@@ -896,7 +854,7 @@ def coverage_section(
             "reply's database score, so the rows add up. The costliest cuts come first.",
             '',
             *table(
-                ['Line', 'Chapter source', 'Reach', 'Moves dropped', 'Cost'],
+                ['Line', 'Chapter source', 'Reach', 'Moves dropped', 'Cost', 'Cost per move'],
                 [
                     [
                         refs.position_cell(c),
@@ -904,6 +862,13 @@ def coverage_section(
                         reach_cell(c['reach']),
                         f'{c["decisions_dropped"]:,}',
                         bounded(c['cost_pp'], c['cost_bounds_pp'], lambda v: weighted(v, signed=True)),
+                        bounded(
+                            c.get('cost_per_move_pp'),
+                            c.get('cost_per_move_bounds_pp') or [0.0, 0.0],
+                            pp_per_move,
+                        )
+                        if c['decisions_dropped']
+                        else 'n/a',
                     ]
                     for c in cuts[:top]
                 ],
@@ -925,7 +890,7 @@ def coverage_section(
     if details['never_reached']:
         notes.append(
             f'{details["never_reached"]:,} recorded moves are never reached with the moves you play, such as '
-            'alternatives that lost and answers to replies with no games; they are left out at every goal.'
+            'alternatives that lost and answers to replies with no games; they are left out at every budget.'
         )
     notations = pgn.get('notations') or {}
     if notations.get('enabled'):
@@ -944,19 +909,21 @@ def coverage_section(
     if chapters:
         text += [
             '<details>',
-            f'<summary>Moves kept by chapter at 1 in {goal:,} games</summary>',
+            f'<summary>Moves kept by chapter at {budget_label(budget_val)}</summary>',
             '',
             'A move recorded in several chapters counts in each. New repertoire score is conditional on entering '
-            'the chapter, with the change from the full repertoire.',
+            'the chapter, with the change from the full repertoire; overall impact weights that change by chapter '
+            'entry probability.',
             '',
             *table(
-                ['Chapter', 'Moves kept', 'Share kept', 'New repertoire score'],
+                ['Chapter', 'Moves kept', 'Share kept', 'New repertoire score', 'Overall impact'],
                 [
                     [
                         refs.label(c['id'], True),
                         f'{c["kept"]:,} of {c["decisions"]:,}',
                         percentage(c['kept'] / c['decisions']),
                         _chapter_trimmed_score_cell(c),
+                        _chapter_overall_impact_cell(c),
                     ]
                     for c in chapters
                 ],
@@ -968,7 +935,7 @@ def coverage_section(
 
 
 def _chapter_trimmed_score_cell(row: JsonObject) -> str:
-    """A chapter's trimmed repertoire score at the coverage goal, with its change from the full repertoire."""
+    """A chapter's trimmed repertoire score at the move budget, with its change from the full repertoire."""
     if not row.get('score'):
         return 'unavailable'
     score_text = bounded_score(row['score'])
@@ -981,7 +948,17 @@ def _chapter_trimmed_score_cell(row: JsonObject) -> str:
     return f'{score_text}<br>{change}'
 
 
-def chapter_coverage_section(
+def _chapter_overall_impact_cell(row: JsonObject) -> str:
+    """A chapter's entry-weighted overall score impact from trimming."""
+    bounds = row.get('overall_impact_bounds_pp')
+    if bounds is None:
+        return 'unavailable'
+    if row.get('overall_impact_pp') == 0.0 and bounds == [0.0, 0.0]:
+        return 'unchanged'
+    return bounded(row.get('overall_impact_pp'), bounds, lambda v: weighted(v, signed=True))
+
+
+def chapter_budget_section(
     bundle: Bundle,
     cid: str,
     refs: Chapters,
@@ -989,31 +966,24 @@ def chapter_coverage_section(
     level: str = '##',
     anchor: str | None = None,
 ) -> list[str]:
-    """How one chapter scores when trimmed to each coverage goal, and what your goal keeps and cuts in it."""
-    data = bundle.get('coverage')
+    """How one chapter scores when trimmed to each move budget, and what your budget keeps and cuts in it."""
+    data = bundle.get('budget')
     if not data:
         return []
-    details = data['at_goal']
-    chapter_cov = next((c for c in details['chapters'] if c['id'] == cid), None)
-    if chapter_cov is None:
+    details = data['at_budget']
+    chapter_bud = next((c for c in details['chapters'] if c['id'] == cid), None)
+    if chapter_bud is None:
         return []
     color = bundle['report']['color']
-    goal = data['goal']
+    budget_val = data['budget']
     pgn = details['pgn']
     name = pgn['path'].rsplit('/', 1)[-1]
     left_out = cid in (pgn.get('chapters_left_out') or [])
-    protected = details.get('protected') or {}
-    chapter_protected = [
-        item
-        for item in (protected.get('positions') or [])
-        if cid in (item.get('chapter_attribution') or {}).get('source_ids', [])
-    ]
     chapter_cuts = [c for c in details['cuts'] if cid in (c.get('chapter_attribution') or {}).get('source_ids', [])]
-    ch_levels = chapter_cov.get('levels') or []
-    prow = chapter_cov.get('protected_row')
+    ch_levels = chapter_bud.get('levels') or []
 
-    decisions = chapter_cov['decisions']
-    kept = chapter_cov['kept']
+    decisions = chapter_bud['decisions']
+    kept = chapter_bud['kept']
     if decisions:
         share = percentage(kept / decisions)
         moves_phrase = f'keeps **{kept:,} of {decisions:,}** recorded moves ({share}) in this chapter'
@@ -1021,14 +991,14 @@ def chapter_coverage_section(
         moves_phrase = 'has no reachable recorded moves in this chapter'
 
     score_phrase = ''
-    if chapter_cov.get('score'):
+    if chapter_bud.get('score'):
         full_score = ch_levels[-1]['score'] if ch_levels and ch_levels[-1].get('score') else None
         if full_score is not None:
-            score_phrase = f', scoring {bounded_score(chapter_cov["score"])} instead of {bounded_score(full_score)}'
+            score_phrase = f', scoring {bounded_score(chapter_bud["score"])} instead of {bounded_score(full_score)}'
         else:
-            score_phrase = f', scoring {bounded_score(chapter_cov["score"])}'
-        if chapter_cov.get('leaving_earlier') is not None:
-            score_phrase += f'; {percentage(chapter_cov["leaving_earlier"])} of chapter games leave preparation earlier'
+            score_phrase = f', scoring {bounded_score(chapter_bud["score"])}'
+        if chapter_bud.get('leaving_earlier') is not None:
+            score_phrase += f'; {percentage(chapter_bud["leaving_earlier"])} of chapter games leave preparation earlier'
 
     pgn_phrase = (
         f' This chapter is left out of the trimmed PGN ([{name}](@{pgn["path"]})) because it adds no kept moves '
@@ -1038,85 +1008,45 @@ def chapter_coverage_section(
     )
 
     text = [
-        *section(f'{level} Coverage goal', anchor),
-        f'At your overall coverage goal of **1 in {goal:,} games**, the trimmed repertoire {moves_phrase}'
-        f'{score_phrase}. Coverage cutoffs use overall repertoire reach across all {color.title()} games, while '
-        'this chapter\'s score and games leaving preparation earlier below are conditional on entering the chapter.'
+        *section(f'{level} Move budget', anchor),
+        f'At your overall move budget of **{budget_label(budget_val)}**, the trimmed repertoire {moves_phrase}'
+        f'{score_phrase}. Pruning maximizes overall expected score across all {color.title()} games, while '
+        "this chapter's score and games leaving preparation earlier below are conditional on entering the chapter."
         + pgn_phrase
-        + f' [Overall coverage goal](#{color}-coverage) · {about("coverage")}.',
+        + f' [Overall move budget](#{color}-budget) · {about("budget")}.',
         '',
     ]
 
     if ch_levels:
-        goal_rows: list[list[Cell]] = []
+        budget_rows: list[list[Cell]] = []
         for r in ch_levels:
-            show_prow = (
-                r['goal'] == goal
-                and bool(prow)
-                and (
-                    prow['kept'] != r['kept']
-                    or prow.get('leaving_earlier') != r.get('leaving_earlier')
-                    or prow.get('change_pp') != r.get('change_pp')
-                )
+            label = (
+                f'**{budget_label(r["budget"])}** (your budget)'
+                if r['budget'] == budget_val
+                else budget_label(r['budget'])
             )
-            if r['goal'] == goal and not show_prow:
-                label = f'**{coverage_goal_label(r["goal"])}** (your goal)'
-            else:
-                label = coverage_goal_label(r['goal'])
-            goal_rows.append(
+            budget_rows.append(
                 [
                     label,
-                    f'{r["decisions"]:,}' if r['goal'] is None else f'{r["kept"]:,} of {r["decisions"]:,}',
+                    f'{r["decisions"]:,}' if r['budget'] is None else f'{r["kept"]:,} of {r["decisions"]:,}',
                     'unavailable' if r.get('leaving_earlier') is None else percentage(r['leaving_earlier']),
                     'unavailable' if not r.get('score') else bounded_score(r['score']),
                     ''
-                    if r['goal'] is None
-                    else ('unavailable' if r.get('change_bounds_pp') is None else coverage_change(r)),
+                    if r['budget'] is None
+                    else ('unavailable' if r.get('change_bounds_pp') is None else budget_change(r)),
                 ]
             )
-            if show_prow and prow is not None:
-                goal_rows.append(
-                    [
-                        f'**1 in {goal:,} + critical** (your trimmed PGN)',
-                        f'{prow["kept"]:,} of {prow["decisions"]:,}',
-                        'unavailable' if prow.get('leaving_earlier') is None else percentage(prow['leaving_earlier']),
-                        'unavailable' if not prow.get('score') else bounded_score(prow['score']),
-                        'unavailable' if prow.get('change_bounds_pp') is None else coverage_change(prow),
-                    ]
-                )
         text += table(
-            ['Coverage goal', 'Chapter moves', 'Games leaving prep earlier', 'Score', 'Change'],
-            goal_rows,
+            ['Move budget', 'Chapter moves', 'Games leaving prep earlier', 'Score', 'Change'],
+            budget_rows,
         )
-
-    if chapter_protected:
-        text += [
-            f'**Critical moves kept below 1 in {goal:,} games**',
-            '',
-            f'{len(chapter_protected):,} critical move{"s" if len(chapter_protected) != 1 else ""} triggered in '
-            'this chapter below the reach cutoff.',
-            '',
-            *table(
-                ['Line', 'Chapter source', 'Overall reach', 'Your move', 'Why kept'],
-                [
-                    [
-                        refs.position_cell(item),
-                        refs.sources(item),
-                        reach_cell(item['reach']),
-                        escape(item['own_move_san']),
-                        '; '.join(_format_protection_reason(reason) for reason in item['reasons']),
-                    ]
-                    for item in chapter_protected
-                ],
-            ),
-        ]
 
     if chapter_cuts:
         cost = sum(c['cost_bounds_pp'][0] for c in chapter_cuts), sum(c['cost_bounds_pp'][1] for c in chapter_cuts)
         exact = all(c['cost_pp'] is not None for c in chapter_cuts)
         dropped = sum(c['decisions_dropped'] for c in chapter_cuts)
         text += [
-            f'**Where preparation now ends at 1 in {goal:,} games**',
+            f'**Where preparation now ends at {budget_label(budget_val)}**',
             '',
             f'{len(chapter_cuts):,} cut position{"s" if len(chapter_cuts) != 1 else ""} in this chapter, dropping '
             f'{dropped:,} move{"s" if dropped != 1 else ""} for '
@@ -1124,7 +1054,7 @@ def chapter_coverage_section(
             + ' of the overall score. Reach and overall cost are on the overall repertoire, matching the main report.',
             '',
             *table(
-                ['Line', 'Chapter source', 'Overall reach', 'Moves dropped', 'Overall cost'],
+                ['Line', 'Chapter source', 'Overall reach', 'Moves dropped', 'Overall cost', 'Cost per move'],
                 [
                     [
                         refs.position_cell(c),
@@ -1132,6 +1062,13 @@ def chapter_coverage_section(
                         reach_cell(c['reach']),
                         f'{c["decisions_dropped"]:,}',
                         bounded(c['cost_pp'], c['cost_bounds_pp'], lambda v: weighted(v, signed=True)),
+                        bounded(
+                            c.get('cost_per_move_pp'),
+                            c.get('cost_per_move_bounds_pp') or [0.0, 0.0],
+                            pp_per_move,
+                        )
+                        if c['decisions_dropped']
+                        else 'n/a',
                     ]
                     for c in chapter_cuts[:top]
                 ],

@@ -345,8 +345,8 @@ def test_entire_cached_pipeline_keeps_two_readable_reports(tmp_path, monkeypatch
     import sys
 
     from repertoire import (
+        budget,
         character,
-        coverage,
         engine,
         openings,
         position_correlations,
@@ -366,8 +366,8 @@ def test_entire_cached_pipeline_keeps_two_readable_reports(tmp_path, monkeypatch
     for module in [vulnerabilities, preparation, character, ratings, openings, report_insights, engine]:
         monkeypatch.setattr(sys, 'argv', ['analysis', str(path), '--cache', str(cache)])
         module.main()
-    monkeypatch.setattr(sys, 'argv', ['coverage', str(path), '--cache', str(cache), '--goal', '300'])
-    coverage.main()
+    monkeypatch.setattr(sys, 'argv', ['budget', str(path), '--cache', str(cache), '--budget', '250'])
+    budget.main()
     monkeypatch.setattr(sys, 'argv', ['correlations', str(path), '--cache', str(cache)])
     position_correlations.main()
     generate([path], require_complete=True)
@@ -979,7 +979,7 @@ def test_combined_row_and_elo_are_rendered_in_both_documents(complete, monkeypat
             'Strengths',
             *(['Transpositions'] if '### Transpositions' in subsection else []),
             'Effort and value',
-            'Coverage goal',
+            'Move budget',
             'Equivalent gap reach',
             'Prepared-depth distribution',
             'Branch score spread',
@@ -1319,7 +1319,7 @@ def test_delta_per_depth_in_chapter_tables_and_effort_section(complete):
     assert full.count('| Delta<br>Per depth |') >= 2  # overview and chapter table
     assert summary.count('| Delta<br>Per depth |') >= 2
     assert all('| Delta<br>Per depth |' in page for page in pages)
-    effort_block = full.split('### Effort and value', 1)[1].split('### Coverage goal', 1)[0]
+    effort_block = full.split('### Effort and value', 1)[1].split('### Move budget', 1)[0]
     assert '**Chapters by edge per move**' in effort_block
     assert '**Chapters by delta per prepared depth**' in effort_block
     assert effort_block.index('**Chapters by edge per move**') < effort_block.index(

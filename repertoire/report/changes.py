@@ -329,20 +329,18 @@ def _config_and_evidence_section(item: JsonObject) -> list[str]:
         key = change['key']
         if key == 'chapter_order':
             bullets.append(f"**Chapter order:** `{change['old']}` → `{change['new']}`.")
-        elif key == 'coverage_goal':
-            old_g, new_g = change['old'], change['new']
-            old_cov = item['overall']['before'].get('coverage') or {}
-            new_cov = item['overall']['after'].get('coverage') or {}
+        elif key == 'move_budget':
+            old_b, new_b = change['old'], change['new']
+            old_bud = item['overall']['before'].get('budget') or {}
+            new_bud = item['overall']['after'].get('budget') or {}
             detail = ''
-            if old_cov and new_cov:
-                moves = _int_change(old_cov.get('decisions'), new_cov.get('decisions'))
+            if old_bud and new_bud:
+                moves = _int_change(old_bud.get('decisions'), new_bud.get('decisions'))
                 score = _score_change(
-                    old_cov.get('score'), old_cov.get('score_bounds'), new_cov.get('score'), new_cov.get('score_bounds')
+                    old_bud.get('score'), old_bud.get('score_bounds'), new_bud.get('score'), new_bud.get('score_bounds')
                 )
                 detail = f' (kept moves: {moves}; trimmed score: {score})'
-            bullets.append(f'**Coverage goal:** 1 in {old_g:,} games → 1 in {new_g:,} games{detail}.')
-        elif key == 'critical_coverage':
-            bullets.append('**Critical coverage:** protection settings updated.')
+            bullets.append(f'**Move budget:** {old_b:,} moves → {new_b:,} moves{detail}.')
         elif key == 'keep':
             bullets.append('**Pinned lines (`keep`):** updated.')
         elif key == 'trimmed_pgn_notations':
@@ -385,25 +383,26 @@ def _config_and_evidence_section(item: JsonObject) -> list[str]:
         elif key == 'sparse_threshold':
             bullets.append(f"**Sparse threshold:** {change['old']} → {change['new']} games.")
 
-    # Coverage summary when coverage goal itself did not change, but trimmed moves or trimmed score changed.
-    if not any(c['key'] == 'coverage_goal' for c in item.get('config', [])):
-        old_cov = item['overall']['before'].get('coverage')
-        new_cov = item['overall']['after'].get('coverage')
+    # Budget summary when move budget itself did not change, but trimmed moves or trimmed score changed.
+    if not any(c['key'] == 'move_budget' for c in item.get('config', [])):
+        old_bud = item['overall']['before'].get('budget')
+        new_bud = item['overall']['after'].get('budget')
         if (
-            old_cov
-            and new_cov
+            old_bud
+            and new_bud
             and (
-                old_cov.get('decisions') != new_cov.get('decisions')
-                or not _same_float(old_cov.get('score'), new_cov.get('score'))
-                or not _same_bounds(old_cov.get('score_bounds'), new_cov.get('score_bounds'))
+                old_bud.get('decisions') != new_bud.get('decisions')
+                or not _same_float(old_bud.get('score'), new_bud.get('score'))
+                or not _same_bounds(old_bud.get('score_bounds'), new_bud.get('score_bounds'))
             )
         ):
-            moves = _int_change(old_cov.get('decisions'), new_cov.get('decisions'))
+            moves = _int_change(old_bud.get('decisions'), new_bud.get('decisions'))
             score = _score_change(
-                old_cov.get('score'), old_cov.get('score_bounds'), new_cov.get('score'), new_cov.get('score_bounds')
+                old_bud.get('score'), old_bud.get('score_bounds'), new_bud.get('score'), new_bud.get('score_bounds')
             )
             bullets.append(
-                f"**Trimmed repertoire (1 in {new_cov['goal']:,} games):** kept moves {moves}; trimmed score {score}."
+                f"**Trimmed repertoire ({new_bud['budget']:,}-move budget):** "
+                f'kept moves {moves}; trimmed score {score}.'
             )
 
     ev = item.get('evidence') or {}

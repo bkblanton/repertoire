@@ -30,7 +30,9 @@ from .sections import (
     NO_EVALUATIONS,
     alternatives_section,
     branch_spread_section,
-    chapter_coverage_section,
+    budget_section,
+    budget_sentence,
+    chapter_budget_section,
     chapter_main_opening_line,
     chapter_openings_section,
     character_section,
@@ -38,8 +40,6 @@ from .sections import (
     common_positions_section,
     comparisons_section,
     correlations_section,
-    coverage_section,
-    coverage_sentence,
     depth_section,
     edge_section,
     effort_section,
@@ -236,7 +236,7 @@ def chapter_page(
         ('strengths', 'Strengths'),
         ('engine', 'Engine view'),
         ('transpositions', 'Transpositions'),
-        ('coverage', 'Coverage goal'),
+        ('budget', 'Move budget'),
         ('gaps', 'Equivalent gap reach'),
         ('prepared-depth', 'Prepared-depth distribution'),
         ('spread', 'Branch score spread'),
@@ -375,9 +375,9 @@ def chapter_page(
         'No transpositions, free transpositions, or study warnings in this chapter.',
         '',
     ]
-    text += chapter_coverage_section(
-        bundle, cid, refs, max(chapter_top, 10), level='##', anchor=f'{anchor}-coverage'
-    ) or section('## Coverage goal', f'{anchor}-coverage') + ['Coverage analysis pending.', '']
+    text += chapter_budget_section(
+        bundle, cid, refs, max(chapter_top, 10), level='##', anchor=f'{anchor}-budget'
+    ) or section('## Move budget', f'{anchor}-budget') + ['Move budget analysis pending.', '']
     text += gap_section(char, level='##', refs=refs, top=chapter_top, anchor=f'{anchor}-gaps')
     text += depth_section(preparation.get(cid), level='##', anchor=f'{anchor}-prepared-depth')
     text += branch_spread_section(char, level='##', anchor=f'{anchor}-spread') or section(
@@ -464,7 +464,7 @@ def full_report(
         text += engine_section(b, refs, top, anchor=f'{color}-engine')
         text += transpositions_section(b, refs, top, anchor=f'{color}-transpositions')
         text += effort_section(b, refs, top, anchor=f'{color}-effort')
-        text += coverage_section(b, refs, top, anchor=f'{color}-coverage')
+        text += budget_section(b, refs, top, anchor=f'{color}-budget')
         text += gap_section(characters.get('overall'), refs=refs, top=top)
         text += depth_section(preparation.get('overall'), anchor=f'{color}-prepared-depth')
         text += branch_spread_section(characters.get('overall'))
@@ -622,7 +622,7 @@ def summary_report(bundles: Sequence[Bundle], *, has_changes: bool = False) -> s
         engine = engine_sentence(b)
         if engine:
             text += [engine, '']
-        trimmed = coverage_sentence(b)
+        trimmed = budget_sentence(b)
         if trimmed:
             text += [trimmed, '']
         text += exits_section(char, refs, 5)

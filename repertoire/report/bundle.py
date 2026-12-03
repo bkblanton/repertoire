@@ -13,7 +13,7 @@ from ..sharpness import stopping_wdl
 from ..sharpness import summarize as summarize_outcomes
 from ..spread import stopping_counts
 
-Family = Literal['vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine', 'coverage']
+Family = Literal['vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine', 'budget']
 FAMILIES: tuple[Family, ...] = (
     'vulnerabilities',
     'preparation',
@@ -22,7 +22,7 @@ FAMILIES: tuple[Family, ...] = (
     'openings',
     'insights',
     'engine',
-    'coverage',
+    'budget',
 )
 # Companions built from other companions, which must still match the files they were built from.
 SUPPORTED: dict[str, set[str]] = {
@@ -50,7 +50,7 @@ class Bundle(TypedDict):
     openings: NotRequired[JsonObject]
     insights: NotRequired[JsonObject]
     engine: NotRequired[JsonObject]
-    coverage: NotRequired[JsonObject]
+    budget: NotRequired[JsonObject]
 
 
 def load(paths: Iterable[str | Path], strict: bool = True, require_complete: bool = False) -> list[Bundle]:
@@ -143,7 +143,7 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
                 bundle['unavailable'][family] = reason
         if require_complete and bundle['unavailable']:
             raise ValueError(f'{color.title()} analyses incomplete: {bundle["unavailable"]}')
-        order_mode, ordered_ids = saved_chapter_order(bundle.get('coverage'), report['chapters'])
+        order_mode, ordered_ids = saved_chapter_order(bundle.get('budget'), report['chapters'])
         report['chapter_order'] = order_mode
         if ordered_ids:
             report['chapters'] = apply_order(report['chapters'], ordered_ids, lambda c: c['id'])

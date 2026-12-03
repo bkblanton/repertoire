@@ -26,7 +26,7 @@ A few rules hold throughout:
   - [Score spread and outcome volatility](#score-spread-and-outcome-volatility)
   - [Reuse, reply variety and position profiles](#reuse-reply-variety-and-position-profiles)
   - [Effort and value](#effort-and-value)
-  - [Coverage goal](#coverage-goal)
+  - [Move budget](#move-budget)
   - [Engine view](#engine-view)
   - [Transpositions](#transpositions)
     - [Free transpositions](#free-transpositions)
@@ -40,7 +40,7 @@ A few rules hold throughout:
 
 ### The summary
 
-Start with `reports/summary.md`. Notices about changed studies or missing analyses appear above the headline scores. After the headline table, each color opens with short summary lines (prepared depth and equivalent gap reach, engine evaluation where preparation ends, and the coverage goal with its trimmed PGN link) followed by three uncollapsed sections:
+Start with `reports/summary.md`. Notices about changed studies or missing analyses appear above the headline scores. After the headline table, each color opens with short summary lines (prepared depth and equivalent gap reach, engine evaluation where preparation ends, and the move budget with its trimmed PGN link) followed by three uncollapsed sections:
 
 - **Where preparation ends** groups every unprepared reply by the last prepared position before it, so one row is one study task. *Games leaving prep here* is the share of all games with that color whose preparation ends at that position. *Of games at this position* separates a chapter that simply stops (100%) from rare sidelines at a busy position. Unlike other rankings, these rows do not overlap.
 - **Alternatives** (shown only when chapters or side variations compete in the same position) lists each competing move with its score, linked to its line-by-line breakdown in the full report (see [Alternatives](#alternatives)).
@@ -216,21 +216,20 @@ The full report weighs what your preparation earns against the moves it takes to
 
 Thinly sampled moves are left out of both lists.
 
-### Coverage goal
+### Move budget
 
-A coverage goal of **1 in N games** keeps every position where you are to move that games reach at least once in N games, with the moves you play there, and cuts rarer ones. The reply into a cut position becomes an unprepared reply, scored with its row in the parent table like any other, so the trimmed repertoire needs no new tables and is scored exactly like your full repertoire. Set the goal with [`coverage_goal`](usage.md#coverage-goal-and-trimmed-pgn); the default is 1 in 300.
+A **move budget** of M memorized moves trims the repertoire to maximize expected score within that budget. Starting from the full repertoire, greedy dominator-subtree pruning repeatedly removes the own-turn position (together with every own-turn position reachable only through it, the positions it dominates) that minimizes expected posterior score loss per memorized move, using the same Dirichlet posterior and prior as alternative selection, stopping once kept decisions are at most M. The reply into a cut position becomes an unprepared reply, scored with its row in the parent table like any other, so the trimmed repertoire needs no new tables and is scored exactly like your full repertoire. Set the budget with [`move_budget`](usage.md#move-budget-and-trimmed-pgn); the default is 250 moves.
 
-When [engine evaluations](usage.md#engine-evaluations) are imported and `critical_coverage` is enabled (the default), lines below the goal are protected along their routes when they hit a non-trivial only-move cliff (at least 8 points between top two engine moves and 0.008 points per game at risk, excluding single-piece recaptures), a large gap where the engine scores much higher than database play (at least 8 points), or a prepared refutation of a kept move the engine flags as an inaccuracy or worse. Explicit pins in `keep` are protected the same way. When `trimmed_pgn_notations` is enabled, the trimmed PGN also gets updated engine move evaluation NAGs (`!`, `!?`, `?!`, `?`, `??`).
+Roots, finished games, positions reached only through a missing reply table, and explicit pins in `keep` (along with their routes) are never cut. Inside a repetition loop a position is kept or cut as a whole. When `trimmed_pgn_notations` is enabled, the trimmed PGN also gets updated engine move evaluation NAGs (`!`, `!?`, `?!`, `?`, `??`).
 
-Reach counts only routes through kept positions, deciding the positions nearer the start first. Every kept position therefore comes up at least that often in the trimmed repertoire itself (unless kept by criticality protection or `keep`), and nothing kept depends on a line that was cut. A position can be cut although its reach in the full repertoire is just above the goal, when part of its games arrive through positions that were cut: games that leave preparation at a cut position never get there.
-
-The full report's **Coverage goal** section compares pure reach goals from 1 in 100 to 1 in 1,000 games, your own goal, a **`1 in N + critical`** row when protected or pinned moves are kept, and every line:
+The full report's **Move budget** section compares standard budgets (100 to 600 moves, below the full move count), your own budget, and every line:
 
 - **Your moves** counts the positions with a prepared move that games reach, kept out of all of them.
 - **Games leaving prep earlier** is the probability of arriving at a cut position.
 - **Change** is the trimmed score minus your full score, with a paired 95% interval, since both use the same tables.
+- **Marginal value** is the expected posterior score loss per move (in pp/move) of the cheapest remaining removable subtree at that budget.
 
-It then lists the positions your goal cuts, where games now leave preparation. A cut's **cost** is the games arriving there times your score there minus the reply's database score. The costs add up exactly to the change, and each dropped move is counted under the first cut on its most common route, so both columns add up to the totals.
+It then lists the positions your budget cuts, where games now leave preparation. A cut's **cost** is the games arriving there times your score there minus the reply's database score, shown beside **cost per move** (`cost / moves dropped`). The costs add up exactly to the change, and each dropped move is counted under the first cut on its most common route, so both columns add up to the totals. The collapsed chapter breakdown shows each chapter's moves kept, conditional score change, and entry-weighted **overall impact**.
 
 The scores assume you remember every kept move and would have remembered every cut one. A line you meet once in a thousand games is easy to forget, so a cut's cost is the most it can cost in practice.
 

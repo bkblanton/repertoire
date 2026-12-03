@@ -300,12 +300,12 @@ def order_chapters(
 
 
 def saved_chapter_order(
-    coverage_data: Mapping[str, Any] | None, chapters: Sequence[Mapping[str, Any]]
+    budget_data: Mapping[str, Any] | None, chapters: Sequence[Mapping[str, Any]]
 ) -> tuple[str, list[str] | None]:
-    """The saved chapter order mode and ID list from a matching coverage analysis, if present and valid."""
-    if not coverage_data:
+    """The saved chapter order mode and ID list from a matching budget analysis, if present and valid."""
+    if not budget_data:
         return DEFAULT_ORDER, None
-    data = coverage_data.get('chapter_order')
+    data = budget_data.get('chapter_order')
     if not isinstance(data, Mapping):
         return DEFAULT_ORDER, None
     mode = data.get('mode', DEFAULT_ORDER)
@@ -331,8 +331,8 @@ def apply_order[T](items: Sequence[T], ids: Sequence[str] | None, key_fn: Callab
 def saved_order_for_score(
     score_path: str | Path, saved: Mapping[str, Any], report_sha256: str
 ) -> tuple[str, list[str] | None]:
-    """Read the chapter order from a matching sibling coverage JSON, or ('study', None) when absent or stale."""
-    companion = Path(score_path).with_suffix('.coverage.json')
+    """Read the chapter order from a matching sibling budget JSON, or ('study', None) when absent or stale."""
+    companion = Path(score_path).with_suffix('.budget.json')
     if not companion.is_file():
         return DEFAULT_ORDER, None
     try:

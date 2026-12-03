@@ -18,11 +18,11 @@ from typing import Any, cast
 import zstandard
 
 from . import (
+    budget,
     changes,
     chapter_order,
     character,
     compare,
-    coverage,
     engine,
     evals,
     fetch,
@@ -112,9 +112,9 @@ def _execute_task(task: tuple[Any, ...]) -> Any:
         value = MODULES[family].analyze(path, cache)
         write_companion(path, family, value)
         return None
-    if kind == 'coverage':
-        _, path_str, cache, goal, order, critical_cfg, keep_cfg, notations = task
-        coverage.run(Path(path_str), cache, goal, order, critical=critical_cfg, keep=keep_cfg, notations=notations)
+    if kind == 'budget':
+        _, path_str, cache, move_budget, order, keep_cfg, notations = task
+        budget.run(Path(path_str), cache, move_budget, order, keep=keep_cfg, notations=notations)
         return None
     if kind == 'correlations':
         _, paths_str, output_str, cache = task
@@ -631,30 +631,27 @@ def _build_offline(
                 )
         for color, config, path in zip(('white', 'black'), (white_config, black_config), paths):
             loaded = scoring.load_config(config)
-            goal = coverage.goal_from_config(loaded)
+            move_budget = budget.budget_from_config(loaded)
             order = chapter_order.order_from_config(loaded)
-            critical_cfg = coverage.critical_config_from_config(loaded)
-            keep_cfg = loaded.get(coverage.KEEP_CONFIG_KEY, [])
-            notations = coverage.notations_from_config(loaded)
-            cov_deps = [f'{color}.score']
-            if source_file is not None:
-                cov_deps.append('evals.import')
+            keep_cfg = loaded.get(budget.KEEP_CONFIG_KEY, [])
+            notations = budget.notations_from_config(loaded)
+            budget_deps = [f'{color}.score']
+            if source_file is not None and notations:
+                budget_deps.append('evals.import')
 
-            def make_coverage_inputs(
+            def make_budget_inputs(
                 path: Path = path,
-                goal: int = goal,
+                move_budget: int = move_budget,
                 order: str = order,
-                critical_cfg: JsonObject = critical_cfg,
                 keep_cfg: object = keep_cfg,
                 notations: bool = notations,
             ) -> JsonObject:
-                required = [path, evals.STORE] if (critical_cfg['enabled'] or notations) else [path]
+                required = [path, evals.STORE] if notations else [path]
                 return dict(
                     code=analysis_code,
                     files=file_inputs(required),
-                    goal=goal,
+                    move_budget=move_budget,
                     chapter_order=order,
-                    critical_coverage=critical_cfg,
                     keep=keep_cfg,
                     trimmed_pgn_notations=notations,
                     cache=cache,
@@ -662,12 +659,12 @@ def _build_offline(
 
             specs.append(
                 _StepSpec(
-                    name=f'{color}.coverage',
-                    deps=tuple(cov_deps),
+                    name=f'{color}.budget',
+                    deps=tuple(budget_deps),
                     priority=2,
-                    inputs=make_coverage_inputs,
-                    outputs=[path.with_suffix('.coverage.json'), coverage.pgn_path(path, color, goal)],
-                    task=('coverage', str(path), cache, goal, order, critical_cfg, keep_cfg, notations),
+                    inputs=make_budget_inputs,
+                    outputs=[path.with_suffix('.budget.json'), budget.pgn_path(path, color, move_budget)],
+                    task=('budget', str(path), cache, move_budget, order, keep_cfg, notations),
                 )
             )
         correlation = directory / 'prepared-depth-gain-correlation.json'
@@ -727,7 +724,7 @@ def _build_offline(
             specs.append(
                 _StepSpec(
                     name=step_name,
-                    deps=(f'{comp_color}.score', f'{comp_color}.coverage'),
+                    deps=(f'{comp_color}.score', f'{comp_color}.budget'),
                     priority=3,
                     inputs=make_comparison_inputs,
                     outputs=[data_path, page_path],
@@ -759,7 +756,7 @@ def _build_offline(
                         lambda args=args: dict(
                             code=analysis_code,
                             files=file_inputs([args.pgn]),
-                            # The coverage goal and chapter order are left out, so changing them never rescores.
+                            # The move budget and chapter order are left out, so changing them never rescores.
                             configuration=scoring.scored_configuration(scoring.load_config(args.config)),
                             color=args.color,
                             cache=cache,
@@ -820,30 +817,27 @@ def _build_offline(
                         analyze,
                     )
             for color, config, path in zip(('white', 'black'), (white_config, black_config), paths):
-                # The goal, chapter order, critical coverage rules and pinned lines decide only this step, the trimmed
+                # The move budget, chapter order, pinned lines and PGN notations decide only this step, the trimmed
                 # PGN and rendering; the score and other analyses ignore them.
                 loaded = scoring.load_config(config)
-                goal = coverage.goal_from_config(loaded)
+                move_budget = budget.budget_from_config(loaded)
                 order = chapter_order.order_from_config(loaded)
-                critical_cfg = coverage.critical_config_from_config(loaded)
-                keep_cfg = loaded.get(coverage.KEEP_CONFIG_KEY, [])
-                notations = coverage.notations_from_config(loaded)
+                keep_cfg = loaded.get(budget.KEEP_CONFIG_KEY, [])
+                notations = budget.notations_from_config(loaded)
 
-                def coverage_inputs(
+                def budget_inputs(
                     path: Path = path,
-                    goal: int = goal,
+                    move_budget: int = move_budget,
                     order: str = order,
-                    critical_cfg: JsonObject = critical_cfg,
                     keep_cfg: object = keep_cfg,
                     notations: bool = notations,
                 ) -> JsonObject:
-                    required = [path, evals.STORE] if (critical_cfg['enabled'] or notations) else [path]
+                    required = [path, evals.STORE] if notations else [path]
                     return dict(
                         code=analysis_code,
                         files=file_inputs(required),
-                        goal=goal,
+                        move_budget=move_budget,
                         chapter_order=order,
-                        critical_coverage=critical_cfg,
                         keep=keep_cfg,
                         trimmed_pgn_notations=notations,
                         cache=cache,
@@ -851,18 +845,17 @@ def _build_offline(
 
                 def trim(
                     path: Path = path,
-                    goal: int = goal,
+                    move_budget: int = move_budget,
                     order: str = order,
-                    critical_cfg: JsonObject = critical_cfg,
                     keep_cfg: Any = keep_cfg,
                     notations: bool = notations,
                 ) -> None:
-                    coverage.run(path, cache, goal, order, critical=critical_cfg, keep=keep_cfg, notations=notations)
+                    budget.run(path, cache, move_budget, order, keep=keep_cfg, notations=notations)
 
                 runner.step(
-                    f'{color}.coverage',
-                    coverage_inputs,
-                    [path.with_suffix('.coverage.json'), coverage.pgn_path(path, color, goal)],
+                    f'{color}.budget',
+                    budget_inputs,
+                    [path.with_suffix('.budget.json'), budget.pgn_path(path, color, move_budget)],
                     trim,
                 )
             correlation = directory / 'prepared-depth-gain-correlation.json'
@@ -887,7 +880,7 @@ def _build_offline(
             results += compare_step(runner, entry, directory, folder, cache, offline, comparison_code)
     render_inputs = (
         paths
-        + [path.with_suffix(f'.{family}.json') for path in paths for family in (*FAMILIES, 'coverage')]
+        + [path.with_suffix(f'.{family}.json') for path in paths for family in (*FAMILIES, 'budget')]
         + [correlation, rating_correlation]
         + results
     )

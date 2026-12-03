@@ -1,20 +1,17 @@
-"""Coverage goals: learn the moves for positions that come up often enough, and leave rarer ones to the database.
+"""Move budgets: keep the highest-value memorized moves for a target budget, leaving low-value lines to the database.
 
-A goal of 1 in N games keeps every position where you are to move that games reach at least once in N games,
-counting only routes through kept positions (evaluate.coverage), together with the moves you play there. A position
-reached less often is cut: the opponent's move into it becomes an unprepared reply, scored with its row in the
-parent table like any other, so the trimmed repertoire needs no new tables. It is scored exactly like the full
-repertoire, and the cost of each cut, the games arriving there times your score there minus the reply's database
-score, adds up to the change.
+Starting from the full repertoire, greedy dominator-subtree pruning repeatedly cuts the removable own-turn position
+(together with every own-turn position it dominates) that minimizes expected posterior score loss per memorized move.
+The opponent's move into a cut position becomes an unprepared reply, scored with its row in the parent table like any
+other, so the trimmed repertoire needs no new tables and reproduces the exact score change as the sum of cut costs.
 
-The stage also writes the trimmed repertoire at your goal as a PGN made from your own export, keeping its chapters,
-comments and annotations. Your studies, the export and every other analysis keep the full repertoire.
+The stage also writes the trimmed repertoire at your move budget as a PGN made from your own export, keeping its
+chapters, comments and annotations. Your studies, the export and every other analysis keep the full repertoire.
 """
 
 import argparse
 import io
 import json
-import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,12 +37,8 @@ from .context import DEFAULT_CACHE, AnalysisContext, write_companion
 from .engine import (
     MOVE_EVAL_NAGS,
     database_move_gain,
-    expected_score,
-    is_trivial_recapture,
     move_evaluation_nag,
     needs_child_evals,
-    position_sharpness,
-    pv_first_move,
 )
 from .evals import Evaluation, Store
 from .evaluate import (
@@ -56,10 +49,10 @@ from .evaluate import (
     backward,
     best_routes,
     by_position,
-    coverage,
     reaches,
     stopping_vector,
     summarize,
+    trimmed_reach,
 )
 from .graph import Graph, Transitions, chapter_ids, parse_games, read_games, resolve, topology
 from .layout import report_directory
@@ -67,71 +60,32 @@ from .model import Model, Sampled, arrival_counts, empirical, prepare
 from .schema import JsonObject, Position
 from .score import (
     CONFIG,
-    COVERAGE_KEY,
-    CRITICAL_COVERAGE_KEY,
     KEEP_KEY,
+    MOVE_BUDGET_KEY,
     TRIMMED_PGN_NOTATIONS_KEY,
     entry_positions,
     load_config,
 )
 from .uncertainty import Gradient, Posterior, difference_interval, paired_variance
 
-CONFIG_KEY = COVERAGE_KEY
-CRITICAL_KEY = CRITICAL_COVERAGE_KEY
+CONFIG_KEY = MOVE_BUDGET_KEY
 KEEP_CONFIG_KEY = KEEP_KEY
 NOTATIONS_KEY = TRIMMED_PGN_NOTATIONS_KEY
-DEFAULT_GOAL = 300
-DEFAULT_CRITICAL: dict[str, Any] = {
-    'enabled': True,
-    'min_reach_goal': 2000,
-    'only_move_gap_pp': 8.0,
-    'only_move_risk_pp': 0.008,
-    'engine_vs_db_pp': 8.0,
-    'own_move_loss_pp': 5.0,
-    'max_own_loss_pp': 3.0,
-    'refutation_min_reach_goal': 5000,
-}
-# The levels every report compares, as N in "1 in N games"; your own goal is added when it is not one of them.
-GOALS = (100, 150, 200, 300, 400, 600, 800, 1000)
+DEFAULT_BUDGET = 250
+# The levels every report compares, as maximum memorized moves; levels >= total moves are omitted except your own.
+BUDGETS = (100, 150, 200, 250, 300, 400, 500, 600)
 TRIMMED_DIRECTORY = 'trimmed'
 
 
-def goal_from_config(config: Mapping[str, object]) -> int:
-    """The coverage goal N of a configuration, 1 in N games, defaulting to 1 in 300."""
-    value = config.get(CONFIG_KEY, DEFAULT_GOAL)
-    if isinstance(value, bool) or not isinstance(value, int) or value < 2:
-        raise ValueError(f'{CONFIG_KEY} must be a whole number of games, at least 2 (1 in N games): {value!r}')
+def budget_from_config(config: Mapping[str, object]) -> int:
+    """The move budget of a configuration, defaulting to 250 moves."""
+    for legacy in ('coverage_goal', 'critical_coverage'):
+        if legacy in config:
+            raise ValueError(f'{legacy} is no longer supported; use {CONFIG_KEY} (maximum memorized moves) instead')
+    value = config.get(CONFIG_KEY, DEFAULT_BUDGET)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f'{CONFIG_KEY} must be a whole number of moves, at least 1: {value!r}')
     return value
-
-
-def critical_config_from_config(config: Mapping[str, object]) -> JsonObject:
-    """Validate and normalize the optional `critical_coverage` block in a color configuration."""
-    raw = config.get(CRITICAL_KEY)
-    result = dict(DEFAULT_CRITICAL)
-    if raw is None:
-        return result
-    if isinstance(raw, bool):
-        result['enabled'] = raw
-        return result
-    if not isinstance(raw, Mapping):
-        raise ValueError(f'{CRITICAL_KEY} must be a boolean or an object: {raw!r}')
-    unknown = sorted(set(raw) - set(DEFAULT_CRITICAL))
-    if unknown:
-        raise ValueError(f'{CRITICAL_KEY} contains unknown options: {", ".join(unknown)}')
-    for key, value in raw.items():
-        if key == 'enabled':
-            if not isinstance(value, bool):
-                raise ValueError(f'{CRITICAL_KEY}.enabled must be a boolean: {value!r}')
-            result[key] = value
-        elif key in ('min_reach_goal', 'refutation_min_reach_goal'):
-            if isinstance(value, bool) or not isinstance(value, int) or value < 2:
-                raise ValueError(f'{CRITICAL_KEY}.{key} must be an integer >= 2: {value!r}')
-            result[key] = value
-        else:
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError(f'{CRITICAL_KEY}.{key} must be a non-negative number: {value!r}')
-            result[key] = float(value)
-    return result
 
 
 def keep_from_config(config: Mapping[str, object], graph: Graph) -> list[Position]:
@@ -151,20 +105,20 @@ def keep_from_config(config: Mapping[str, object], graph: Graph) -> list[Positio
 
 
 def notations_from_config(config: Mapping[str, object]) -> bool:
-    """Whether trimmed PGN output automatically applies engine move-evaluation NAGs (!, ?!, ?, ??)."""
+    """Whether trimmed PGN output automatically applies engine move-evaluation NAGs (!, !?, ?!, ?, ??)."""
     value = config.get(NOTATIONS_KEY, False)
     if not isinstance(value, bool):
         raise ValueError(f'{NOTATIONS_KEY} must be a boolean: {value!r}')
     return value
 
 
-def pgn_name(color: str, goal: int) -> str:
-    return f'{color}-1-in-{goal}.pgn'
+def pgn_name(color: str, budget: int) -> str:
+    return f'{color}-{budget}-moves.pgn'
 
 
-def pgn_path(score_path: str | Path, color: str, goal: int) -> Path:
+def pgn_path(score_path: str | Path, color: str, budget: int) -> Path:
     """Where the trimmed PGN goes: beside the reports, in their trimmed folder."""
-    return report_directory(score_path) / TRIMMED_DIRECTORY / pgn_name(color, goal)
+    return report_directory(score_path) / TRIMMED_DIRECTORY / pgn_name(color, budget)
 
 
 def trim(transitions: Transitions, cut: Collection[Position]) -> Transitions:
@@ -194,12 +148,13 @@ class Repertoire:
 
 @dataclass
 class Level:
-    goal: int | None
+    budget: int | None
     reach: dict[Position, float]
     cut: set[Position]
     unknown: set[Position]
     repertoire: Repertoire
     root: np.ndarray
+    marginal_cost_pp: float | None
     # Per cut node: the change in its score vector, and the unresolved probability the cut removes (lost) or adds
     # through replies with no games (added).
     costs: dict[Position, np.ndarray]
@@ -213,8 +168,8 @@ class Level:
         return (known if not lost and not added else None), [known - lost, known + added]
 
 
-class Coverage:
-    """The full repertoire of a saved score and its trimmed versions at each goal."""
+class Budget:
+    """The full repertoire of a saved score and its value-pruned versions at each move budget."""
 
     def __init__(self, analysis: AnalysisContext, cache: str | Path) -> None:
         self.analysis = analysis
@@ -228,12 +183,15 @@ class Coverage:
             root[[KNOWN, UNKNOWN]], [saved['resolved_contribution'], saved['unresolved_mass']], atol=1e-12, rtol=0
         ):
             raise AssertionError('Reconstructed model differs from saved scores')
-        self.reach, _, self.unknown = coverage(self.full.model, self.full.order, self.full.raw, self.roots, 0.0)
+        self.reach, self.unknown = trimmed_reach(self.full.model, self.full.order, self.full.raw, self.roots)
         # Your moves games reach: one per position, however many occurrences a repetition loop gives it.
         self.decisions = {position_of(k) for k in self.full.own if self.reach[k] > 0 or k in self.unknown}
         self.gradient = self.full.posterior.gradient(self.roots)
         self.chapter_starts: dict[str, Weights] = {
             s['id']: cast(Weights, s['starts']) for s in analysis.scopes() if s['chapter'] is not None
+        }
+        self.chapter_entry_probabilities: dict[str, float | None] = {
+            c['id']: (c.get('score') or {}).get('entry_probability') for c in analysis.saved.get('chapters', [])
         }
         self._chapter_entries: list[Position] = list(
             dict.fromkeys(e for starts in self.chapter_starts.values() for e in starts)
@@ -243,6 +201,16 @@ class Coverage:
         self._chapter_decisions: dict[str, set[Position]] = {
             c['id']: {p for p in self.decisions if c['id'] in self.graph.nodes[p].chapters} for c in self.graph.chapters
         }
+        # Precomputed posterior branch table for fast greedy dominator-subtree pruning.
+        self._post_branches: dict[Position, list[tuple[Position | None, float, float]]] = {}
+        for k in self.full.order:
+            blist: list[tuple[Position | None, float, float]] = []
+            for b, (p, s) in zip(self.full.model[k].branches, self.full.posterior.sample[k]):
+                if not p:
+                    continue
+                sk = float(b.fixed_score) if b.fixed_score is not None else (0.0 if s is None else float(s))
+                blist.append((b.target, float(p), sk))
+            self._post_branches[k] = blist
 
     def repertoire(self, transitions: Transitions) -> Repertoire:
         order = topology(transitions, list(self.roots))
@@ -255,15 +223,207 @@ class Coverage:
     def root_vector(self, repertoire: Repertoire) -> np.ndarray:
         return cast(np.ndarray, sum(w * repertoire.values[k] for k, w in self.roots.items()))
 
-    def level(self, goal: int | None, keep: Collection[Position] = ()) -> Level:
-        reach, cut, unknown = coverage(
-            self.full.model,
-            self.full.order,
-            self.full.raw,
-            self.roots,
-            1 / goal if goal else 0.0,
-            keep=keep,
-        )
+    def _post_eval(self, cut_set: set[Position]) -> tuple[dict[Position, float], dict[Position, float]]:
+        """Posterior expected value and posterior reach for every active node under `cut_set`."""
+        vals: dict[Position, float] = {}
+        for k in self.full.order:
+            if k in cut_set:
+                continue
+            vals[k] = sum(
+                pf * (vals[t] if (t is not None and t not in cut_set) else sk) for t, pf, sk in self._post_branches[k]
+            )
+        mass: dict[Position, float] = {}
+        for r, w in self.roots.items():
+            if w:
+                mass[r] = mass.get(r, 0.0) + w
+        for k in reversed(self.full.order):
+            m = mass.get(k, 0.0)
+            if not m or k in cut_set:
+                continue
+            for t, pf, _ in self._post_branches[k]:
+                if t is not None and t not in cut_set:
+                    mass[t] = mass.get(t, 0.0) + m * pf
+        return vals, mass
+
+    def _raw_reachable_parents(
+        self, cut_set: set[Position]
+    ) -> tuple[dict[Position, float], set[Position], dict[Position, list[Position | None]]]:
+        """Active raw reach, unknown-reach nodes, and active parent lists (for dominators) under `cut_set`."""
+        raw_reach, unknown = trimmed_reach(self.full.model, self.full.order, self.full.raw, self.roots, cut_set)
+        parents: dict[Position, list[Position | None]] = {
+            r: [None] for r, w in self.roots.items() if w and r not in cut_set
+        }
+        for k in reversed(self.full.order):
+            if k in cut_set or (raw_reach[k] <= 0 and k not in unknown):
+                continue
+            node = self.full.model[k]
+            for b, (p, _) in zip(node.branches, self.full.raw[k]):
+                if b.target is not None and b.target not in cut_set and (p > 0 or k in unknown):
+                    parents.setdefault(b.target, []).append(k)
+            if k in unknown or (node.branches[0].kind == 'unresolved_distribution' and raw_reach[k] > 0):
+                for t in node.potential_targets:
+                    if t not in cut_set:
+                        parents.setdefault(t, []).append(k)
+        return raw_reach, unknown, parents
+
+    def _active_dominators(self, parents: Mapping[Position, list[Position | None]]) -> dict[Position, Position | None]:
+        """Immediate dominators on the active graph given parent lists in reverse topological order."""
+        idom: dict[Position, Position | None] = {}
+        depth: dict[Position | None, int] = {None: 0}
+        for k in reversed(self.full.order):
+            plist = parents.get(k)
+            if not plist:
+                continue
+            common = plist[0]
+            for p in plist[1:]:
+                a, b = common, p
+                while a != b:
+                    if depth[a] < depth[b]:
+                        a, b = b, a
+                    a = idom[cast(Position, a)]
+                common = a
+            idom[k] = common
+            depth[k] = depth[common] + 1
+        return idom
+
+    def prune_trace(
+        self, target_budgets: Sequence[int | None], pinned: Collection[Position] = ()
+    ) -> dict[int | None, tuple[set[Position], float | None]]:
+        """Run one greedy dominator-subtree pruning pass and snapshot every requested budget."""
+        pinned_pos = {position_of(p) for p in pinned}
+        root_pos = {position_of(r) for r in self.roots}
+        own_set = set(self.full.own)
+        nodes_by_pos: dict[Position, list[Position]] = {}
+        for k in self.full.order:
+            nodes_by_pos.setdefault(position_of(k), []).append(k)
+
+        numeric_targets = sorted({b for b in target_budgets if b is not None}, reverse=True)
+        snapshots: dict[int | None, tuple[set[Position], float | None]] = {}
+        if None in target_budgets:
+            snapshots[None] = (set(), None)
+        if not numeric_targets:
+            return snapshots
+
+        cut_set: set[Position] = set()
+        ti = 0
+        while True:
+            raw_reach, unknown, parents = self._raw_reachable_parents(cut_set)
+            active_own_nodes = [
+                k for k in self.full.order if k in own_set and k not in cut_set and (raw_reach[k] > 0 or k in unknown)
+            ]
+            curr_decisions = {position_of(k) for k in active_own_nodes} & self.decisions
+            unknown_pos = {position_of(k) for k in unknown}
+            protected_pos = pinned_pos | unknown_pos | root_pos
+
+            # Find removable candidates and the minimum posterior loss per memorized move.
+            idom = self._active_dominators(parents)
+            # Positions whose removal would disconnect any protected position cannot be cut.
+            forbidden_nodes: set[Position] = set()
+            for k in parents:
+                if position_of(k) in protected_pos:
+                    cur: Position | None = k
+                    while cur is not None:
+                        forbidden_nodes.add(cur)
+                        cur = idom.get(cur)
+            forbidden_pos = {position_of(k) for k in forbidden_nodes} | protected_pos
+
+            active_own_pos = sorted(curr_decisions - forbidden_pos)
+            best_pos: Position | None = None
+            best_ratio = float('inf')
+            best_drop_nodes: set[Position] = set()
+
+            if active_own_pos:
+                vals, post_mass = self._post_eval(cut_set)
+                root_post = sum(w * vals[r] for r, w in self.roots.items() if w and r not in cut_set)
+
+                # Fast path for single-occurrence positions via dominators.
+                single_nodes = [
+                    nodes_by_pos[p][0]
+                    for p in active_own_pos
+                    if len(nodes_by_pos[p]) == 1 and nodes_by_pos[p][0] in parents
+                ]
+                dom_decisions: dict[Position, set[Position]] = {k: set() for k in single_nodes}
+                dom_all_nodes: dict[Position, set[Position]] = {k: set() for k in single_nodes}
+                for k in parents:
+                    pos = position_of(k)
+                    is_dec = k in own_set and pos in curr_decisions
+                    cur_n: Position | None = k
+                    while cur_n is not None:
+                        if cur_n in dom_all_nodes:
+                            dom_all_nodes[cur_n].add(k)
+                            if is_dec:
+                                dom_decisions[cur_n].add(pos)
+                        cur_n = idom.get(cur_n)
+
+                loss_by_node: dict[Position, float] = dict.fromkeys(single_nodes, 0.0)
+                for k in self.full.order:
+                    rk = post_mass.get(k, 0.0)
+                    if not rk or k in cut_set or self.full.model[k].mode != 'opponent':
+                        continue
+                    for t, pf, sk in self._post_branches[k]:
+                        if t is not None and t in loss_by_node:
+                            loss_by_node[t] += rk * pf * (vals[t] - sk)
+
+                single_set = set(single_nodes)
+                for p in active_own_pos:
+                    occ = [n for n in nodes_by_pos[p] if n not in cut_set]
+                    if len(nodes_by_pos[p]) == 1 and occ[0] in single_set:
+                        node_k = occ[0]
+                        m_drop = len(dom_decisions[node_k])
+                        if not m_drop:
+                            continue
+                        ratio = loss_by_node[node_k] / m_drop
+                        if ratio < best_ratio or (ratio == best_ratio and (best_pos is None or p < best_pos)):
+                            best_ratio = ratio
+                            best_pos = p
+                            best_drop_nodes = {n for n in dom_all_nodes[node_k] if n in own_set}
+                    else:
+                        # Exact handling for multi-occurrence positions inside repetition loops.
+                        trial_cut = cut_set | set(occ)
+                        t_raw, t_unk, _ = self._raw_reachable_parents(trial_cut)
+                        t_protected_lost = any(
+                            position_of(k) in protected_pos
+                            for k in parents
+                            if k not in trial_cut and t_raw[k] <= 0 and k not in t_unk
+                        )
+                        if t_protected_lost:
+                            continue
+                        t_own = {
+                            position_of(k)
+                            for k in self.full.order
+                            if k in own_set and k not in trial_cut and (t_raw[k] > 0 or k in t_unk)
+                        } & self.decisions
+                        m_drop = len(curr_decisions - t_own)
+                        if not m_drop:
+                            continue
+                        t_vals, _ = self._post_eval(trial_cut)
+                        t_root = sum(w * t_vals[r] for r, w in self.roots.items() if w and r not in trial_cut)
+                        ratio = (root_post - t_root) / m_drop
+                        if ratio < best_ratio or (ratio == best_ratio and (best_pos is None or p < best_pos)):
+                            best_ratio = ratio
+                            best_pos = p
+                            dropped_positions = curr_decisions - t_own
+                            best_drop_nodes = {
+                                n for n in self.full.order if n in own_set and position_of(n) in dropped_positions
+                            }
+
+            next_marginal_pp = None if best_pos is None else 100.0 * best_ratio
+            while ti < len(numeric_targets) and len(curr_decisions) <= numeric_targets[ti]:
+                snapshots[numeric_targets[ti]] = (set(cut_set), next_marginal_pp)
+                ti += 1
+            if ti >= len(numeric_targets) or best_pos is None:
+                # If pins prevent reaching smaller budgets, snapshot the tightest reachable set for remaining targets.
+                while ti < len(numeric_targets):
+                    snapshots[numeric_targets[ti]] = (set(cut_set), next_marginal_pp)
+                    ti += 1
+                break
+            cut_set |= best_drop_nodes
+
+        return snapshots
+
+    def build_level(self, budget: int | None, cut: set[Position], marginal_cost_pp: float | None) -> Level:
+        """Score a pruned repertoire defined by `cut` and verify the exact cut-cost identity."""
+        reach, unknown = trimmed_reach(self.full.model, self.full.order, self.full.raw, self.roots, cut)
         trimmed = self.repertoire(trim(self.full.transitions, cut)) if cut else self.full
         costs: dict[Position, np.ndarray] = {}
         lost: dict[Position, float] = {}
@@ -284,269 +444,28 @@ class Coverage:
         root = self.root_vector(trimmed)
         total = sum(costs.values(), np.zeros(8))
         if not np.allclose(self.root_vector(self.full) - root, total, atol=1e-9):
-            raise AssertionError('Coverage cut costs do not reproduce the score change')
-        return Level(goal, reach, cut, unknown, trimmed, root, costs, lost, added)
+            raise AssertionError('Budget cut costs do not reproduce the score change')
+        return Level(budget, reach, cut, unknown, trimmed, root, marginal_cost_pp, costs, lost, added)
 
-    def critical_protection(
-        self,
-        base: Level,
-        critical_cfg: Mapping[str, Any],
-        pinned: Collection[Position] = (),
-        store: str | Path | None = None,
-        order: Sequence[str] | None = None,
-    ) -> tuple[Level, JsonObject]:
-        """Rescue engine-critical and manually pinned lines below the coverage goal, keeping their routes intact."""
-        pinned_list = sorted(set(pinned))
-        base_kept = self.kept(base)
-        dropped = self.decisions - base_kept
-        empty_summary: JsonObject = dict(
-            enabled=bool(critical_cfg['enabled']),
-            config=dict(critical_cfg),
-            pinned=pinned_list,
-            decisions_added=0,
-            ancestors_added=0,
-            positions=[],
-            row=None,
-        )
-        if not dropped or (not critical_cfg['enabled'] and not pinned_list):
-            return base, empty_summary
-
-        routes = self.lines()
-        node_for_pos: dict[Position, Position] = {}
-        for k in self.full.order:
-            p = position_of(k)
-            if p not in node_for_pos or self.reach[k] > self.reach[node_for_pos[p]]:
-                node_for_pos[p] = k
-        full_reach = by_position(self.reach)
-
-        parent_info: dict[Position, tuple[Position, str]] = {}
-        for p in self.decisions:
-            _, (root, *moves) = routes[node_for_pos[p]]
-            if not moves:
-                continue
-            cur = root
-            for move in moves[:-1]:
-                cur = next(cast(Position, b.target) for b in self.full.model[cur].branches if b.move == move)
-            parent_info[p] = (position_of(cur), moves[-1])
-
-        evaluations: dict[Position, Evaluation] = {}
-        store_path = Path(evals_store.STORE if store is None else store)
-        if critical_cfg['enabled'] and store_path.is_file():
-            min_reach = 1 / critical_cfg['min_reach_goal']
-            eval_wanted: set[Position] = set(base_kept)
-            for k in base_kept:
-                for move in self.full.transitions[node_for_pos[k]]:
-                    if child := children(k).get(move):
-                        eval_wanted.add(child)
-            for k in dropped:
-                eval_wanted.add(k)
-                if full_reach[k] >= min_reach:
-                    for move in children(k).values():
-                        eval_wanted.add(move)
-            with Store(store_path, read_only=True) as evals:
-                evaluations = evals.read(sorted(eval_wanted))
-
-        triggers: dict[Position, list[JsonObject]] = {}
-        if critical_cfg['enabled'] and evaluations:
-            min_reach = 1 / critical_cfg['min_reach_goal']
-            gap_min = critical_cfg['only_move_gap_pp']
-            risk_min = critical_cfg['only_move_risk_pp']
-            eng_db_min = critical_cfg['engine_vs_db_pp']
-            own_loss_min = critical_cfg['own_move_loss_pp']
-            max_own_loss = critical_cfg['max_own_loss_pp']
-            refut_min_reach = 1 / critical_cfg['refutation_min_reach_goal']
-
-            def own_move_acceptable(pos: Position, target_score: float) -> bool:
-                played = list(self.full.transitions[node_for_pos[pos]])
-                child_map = children(pos)
-                for move in played:
-                    child_pos = child_map.get(move)
-                    sc = expected_score(evaluations.get(child_pos), self.color) if child_pos else None
-                    if sc is None or 100 * (target_score - sc) <= max_own_loss:
-                        return True
-                return False
-
-            # 1. Only-move cliffs: sharp gap and material expected loss per game, excluding single-piece recaptures.
-            for p in sorted(dropped):
-                reach_p = full_reach[p]
-                if reach_p < min_reach:
-                    continue
-                sh = position_sharpness(p, self.color, evaluations, allow_children=True)
-                if not sh or sh['gap_pp'] < gap_min or reach_p * sh['gap_pp'] < risk_min:
-                    continue
-                played = self.full.transitions[node_for_pos[p]]
-                if sh['best_move'] not in played:
-                    child_map = children(p)
-                    if not any(
-                        (sc := expected_score(evaluations.get(child_map.get(m, '')), self.color)) is not None
-                        and 100 * (sh['best_score'] - sc) <= max_own_loss
-                        for m in played
-                    ):
-                        continue
-                pi = parent_info.get(p)
-                if pi and is_trivial_recapture(pi[0], pi[1], sh['best_move'], sh['second_move']):
-                    continue
-                triggers.setdefault(p, []).append(
-                    dict(
-                        kind='only_move',
-                        gap_pp=sh['gap_pp'],
-                        best_move_san=san(p, sh['best_move']),
-                        second_move_san=san(p, sh['second_move']),
-                        source=sh['source'],
-                    )
-                )
-
-            # 2. Engine >> database collapses: pool non-sparse arrivals by transposed target position.
-            arr_reach: dict[Position, float] = {}
-            arr_db_sum: dict[Position, float] = {}
-            for pk in self.full.order:
-                if self.full.model[pk].mode != 'opponent' or self.reach[pk] <= 0:
-                    continue
-                for b, (prob, sc) in zip(self.full.model[pk].branches, self.full.raw[pk]):
-                    if b.target is None or b.move is None or not prob or sc is None:
-                        continue
-                    if sum(b.counts) < self.sparse:
-                        continue
-                    tp = position_of(b.target)
-                    if tp not in dropped:
-                        continue
-                    flow = self.reach[pk] * prob
-                    arr_reach[tp] = arr_reach.get(tp, 0.0) + flow
-                    arr_db_sum[tp] = arr_db_sum.get(tp, 0.0) + flow * sc
-            for tp in sorted(arr_reach):
-                r_arr = arr_reach[tp]
-                if r_arr < min_reach:
-                    continue
-                db_sc = arr_db_sum[tp] / r_arr
-                tsc = expected_score(evaluations.get(tp), self.color)
-                if tsc is None:
-                    continue
-                eng_minus_db = 100 * (tsc - db_sc)
-                if eng_minus_db < eng_db_min:
-                    continue
-                if float(self.full.values[node_for_pos[tp]][KNOWN]) - db_sc < 0.03:
-                    continue
-                if not own_move_acceptable(tp, tsc):
-                    continue
-                triggers.setdefault(tp, []).append(
-                    dict(
-                        kind='engine_vs_db',
-                        engine_minus_db_pp=eng_minus_db,
-                        engine_score=tsc,
-                        database_score=db_sc,
-                    )
-                )
-
-            # 3. Prepared refutations of kept own moves that the engine flags as inaccuracies or worse.
-            for q in sorted(base_kept):
-                s_before = expected_score(evaluations.get(q), self.color)
-                if s_before is None:
-                    continue
-                child_map = children(q)
-                for own_uci in self.full.transitions[node_for_pos[q]]:
-                    after_q = child_map.get(own_uci)
-                    if not after_q:
-                        continue
-                    s_after = expected_score(evaluations.get(after_q), self.color)
-                    if s_after is None:
-                        continue
-                    loss_pp = 100 * (s_before - s_after)
-                    if loss_pp < own_loss_min:
-                        continue
-                    refut = pv_first_move(after_q, evaluations.get(after_q))
-                    ak = node_for_pos.get(after_q)
-                    if not (refut and ak and refut in self.full.transitions.get(ak, {})):
-                        continue
-                    target = self.full.transitions[ak][refut][0]
-                    if target is None:
-                        continue
-                    tp = position_of(target)
-                    if tp in dropped and full_reach[tp] >= refut_min_reach:
-                        triggers.setdefault(tp, []).append(
-                            dict(
-                                kind='refutation',
-                                own_position=q,
-                                own_move_san=san(q, own_uci),
-                                own_loss_pp=loss_pp,
-                                refutation_san=san(after_q, refut),
-                            )
-                        )
-
-        # 4. Manual pinning from `keep`.
-        def route_own_positions(pos: Position) -> list[Position]:
-            _, (root, *moves) = routes[node_for_pos[pos]]
-            result: list[Position] = []
-            cur = root
-            if self.full.model[cur].mode == 'own':
-                result.append(position_of(cur))
-            for move in moves:
-                cur = next(cast(Position, b.target) for b in self.full.model[cur].branches if b.move == move)
-                if self.full.model[cur].mode == 'own':
-                    result.append(position_of(cur))
-            return result
-
-        for p in pinned_list:
-            if p in dropped:
-                triggers.setdefault(p, []).append(dict(kind='pinned'))
-            elif p not in self.decisions and p in node_for_pos and self.reach[node_for_pos[p]] > 0:
-                dropped_on_route = [anc for anc in route_own_positions(p) if anc in dropped]
-                if dropped_on_route:
-                    triggers.setdefault(dropped_on_route[-1], []).append(dict(kind='pinned'))
-
-        if not triggers:
-            return base, empty_summary
-
-        keep_set: set[Position] = set(triggers)
-        for p in triggers:
-            keep_set.update(route_own_positions(p))
-
-        protected_level = self.level(base.goal, keep=keep_set)
-        protected_kept = self.kept(protected_level)
-        added = protected_kept - base_kept
-        if not added:
-            return base, empty_summary
-
-        protected_reach = by_position(protected_level.reach)
-        rows = []
-        for p in sorted(triggers, key=lambda pos: (-protected_reach.get(pos, 0.0), pos)):
-            k = node_for_pos[p]
-            own_sans = [san(p, m) for m in sorted(self.full.transitions[k])]
-            rows.append(
-                dict(
-                    position=p,
-                    line=routes[k][0],
-                    reach=protected_reach.get(p, 0.0),
-                    full_reach=full_reach[p],
-                    own_move_san=' / '.join(own_sans),
-                    reasons=triggers[p],
-                    chapter_attribution=dict(source_ids=self.chapters_of(p, order)),
-                )
-            )
-        summary: JsonObject = dict(
-            enabled=bool(critical_cfg['enabled']),
-            config=dict(critical_cfg),
-            pinned=pinned_list,
-            decisions_added=len(added),
-            ancestors_added=len(added - set(triggers)),
-            positions=rows,
-            row=self.row(protected_level),
-        )
-        return protected_level, summary
+    def level(self, budget: int | None, keep: Collection[Position] = ()) -> Level:
+        """Build a single move-budget level."""
+        snaps = self.prune_trace([budget], pinned=keep)
+        cut, marginal = snaps[budget]
+        return self.build_level(budget, cut, marginal)
 
     def kept(self, level: Level) -> set[Position]:
         """Your moves the level keeps, among those games reach."""
         return {position_of(k) for k in level.repertoire.own} & self.decisions
 
     def row(self, level: Level) -> JsonObject:
-        """One goal's line in the comparison: moves kept, games leaving earlier, and the score."""
+        """One budget's line in the comparison: moves kept, games leaving earlier, score, and marginal value."""
         kept = self.kept(level)
         posterior = level.repertoire.posterior
         gradient = posterior.gradient(self.roots)
         mean = gradient['mean'][COMPLETED] - self.gradient['mean'][COMPLETED]
         change, bounds = level.change()
         return dict(
-            goal=level.goal,
-            threshold=1 / level.goal if level.goal else 0.0,
+            budget=level.budget,
             decisions=len(kept),
             dropped=len(self.decisions - kept),
             leaving_earlier=float(sum((level.reach[k] for k in level.cut), 0.0)),
@@ -560,6 +479,7 @@ class Coverage:
                     mean, paired_variance(self.full.posterior, self.gradient, posterior, gradient)
                 )
             ],
+            marginal_cost_pp=level.marginal_cost_pp,
         )
 
     def lines(self) -> dict[Position, tuple[str, list[str]]]:
@@ -605,18 +525,19 @@ class Coverage:
         eval_rep: Repertoire | None = None,
         kept: set[Position] | None = None,
     ) -> JsonObject:
-        """One chapter's moves kept, games leaving prep earlier, and conditional score at `level`."""
+        """One chapter's moves kept, games leaving prep earlier, conditional score, and overall impact at `level`."""
         recorded = self._chapter_decisions.get(cid, set())
         kept_set = self.kept(level) if kept is None else kept
         kept_count = len(recorded & kept_set)
         decisions_count = len(recorded)
         starts = self.chapter_starts.get(cid, {})
+        entry_prob = self.chapter_entry_probabilities.get(cid)
         row: JsonObject = dict(
-            goal=level.goal,
-            threshold=1 / level.goal if level.goal else 0.0,
+            budget=level.budget,
             decisions=decisions_count,
             kept=kept_count,
             dropped=decisions_count - kept_count,
+            entry_probability=entry_prob,
         )
         if not starts:
             row.update(
@@ -625,6 +546,8 @@ class Coverage:
                 change_pp=None,
                 change_bounds_pp=None,
                 change_interval_pp=None,
+                overall_impact_pp=None,
+                overall_impact_bounds_pp=None,
             )
             return row
         full_eval = self._full_eval_repertoire()
@@ -657,7 +580,7 @@ class Coverage:
                     lost += flow * p * float(full_eval.values[target][UNKNOWN])
                     added += flow * p * float(stop[UNKNOWN])
         if not np.allclose(full_vec - trimmed_vec, cost_vec, atol=1e-9):
-            raise AssertionError(f'Chapter coverage cut costs do not reproduce score change for {cid}')
+            raise AssertionError(f'Chapter budget cut costs do not reproduce score change for {cid}')
         known = -100 * float(cost_vec[KNOWN])
         lost_pp, added_pp = 100 * lost, 100 * added
         change_pp = known if not lost_pp and not added_pp else None
@@ -668,6 +591,10 @@ class Coverage:
             self._full_chapter_gradients[cid] = full_grad
         trimmed_grad = rep.posterior.gradient(starts)
         mean = trimmed_grad['mean'][COMPLETED] - full_grad['mean'][COMPLETED]
+        overall_impact_pp = None if entry_prob is None or change_pp is None else entry_prob * change_pp
+        overall_impact_bounds_pp = (
+            None if entry_prob is None else [entry_prob * change_bounds_pp[0], entry_prob * change_bounds_pp[1]]
+        )
         row.update(
             leaving_earlier=float(leaving_earlier),
             score=summarize(trimmed_vec, rep.posterior.mixture(starts)),
@@ -679,6 +606,8 @@ class Coverage:
                     mean, paired_variance(full_eval.posterior, full_grad, rep.posterior, trimmed_grad)
                 )
             ],
+            overall_impact_pp=overall_impact_pp,
+            overall_impact_bounds_pp=overall_impact_bounds_pp,
         )
         return row
 
@@ -687,9 +616,9 @@ class Coverage:
         level: Level,
         order: Sequence[str] | None = None,
         levels: Sequence[Level] | None = None,
-        base: Level | None = None,
+        pinned: Sequence[Position] = (),
     ) -> JsonObject:
-        """At your goal: every cut and every move it drops, each move counted under the first cut on its most
+        """At your budget: every cut and every move it drops, each move counted under the first cut on its most
         common route, so both add up to the totals."""
         routes = self.lines()
         full_reach = by_position(self.reach)
@@ -732,18 +661,20 @@ class Coverage:
         cuts = []
         for p in sorted(cut_reach, key=lambda p: (-cut_costs.get(p, 0.0), p)):
             cost = cut_costs.get(p, 0.0)
-            # A cut costs your score there minus the reply's result: removing unresolved games below it can only
-            # raise the cost, and a reply with no games of its own can only lower it.
             exact = not lost.get(p) and not added.get(p)
+            n_dropped = counted.get(p, 0)
+            bounds = [cost - added.get(p, 0.0), cost + lost.get(p, 0.0)]
             cuts.append(
                 dict(
                     position=p,
                     line=routes[cut_nodes[p]][0],
                     reach=cut_reach[p],
                     full_reach=full_reach[p],
-                    decisions_dropped=counted.get(p, 0),
+                    decisions_dropped=n_dropped,
                     cost_pp=cost if exact else None,
-                    cost_bounds_pp=[cost - added.get(p, 0.0), cost + lost.get(p, 0.0)],
+                    cost_bounds_pp=bounds,
+                    cost_per_move_pp=(cost / n_dropped) if (exact and n_dropped) else None,
+                    cost_per_move_bounds_pp=([bounds[0] / n_dropped, bounds[1] / n_dropped] if n_dropped else None),
                     chapter_attribution=dict(source_ids=self.chapters_of(p, order)),
                 )
             )
@@ -756,7 +687,6 @@ class Coverage:
                 level_evals.append((lv, lv_eval, self.kept(lv)))
         chapters = []
         ordered_chapters = apply_order(self.graph.chapters, order, lambda c: c['id'])
-        has_protection = base is not None and level is not base
         for c in ordered_chapters:
             cid = c['id']
             chosen_row = self.chapter_row(level, cid, eval_rep=chosen_eval, kept=kept)
@@ -764,18 +694,40 @@ class Coverage:
                 id=cid,
                 decisions=chosen_row['decisions'],
                 kept=chosen_row['kept'],
+                entry_probability=chosen_row['entry_probability'],
                 leaving_earlier=chosen_row['leaving_earlier'],
                 score=chosen_row['score'],
                 change_pp=chosen_row['change_pp'],
                 change_bounds_pp=chosen_row['change_bounds_pp'],
                 change_interval_pp=chosen_row['change_interval_pp'],
+                overall_impact_pp=chosen_row['overall_impact_pp'],
+                overall_impact_bounds_pp=chosen_row['overall_impact_bounds_pp'],
             )
             if level_evals:
                 entry['levels'] = [
                     self.chapter_row(lv, cid, eval_rep=lv_eval, kept=lv_kept) for lv, lv_eval, lv_kept in level_evals
                 ]
-                entry['protected_row'] = chosen_row if has_protection else None
             chapters.append(entry)
+        pinned_rows = []
+        node_for_pos: dict[Position, Position] = {}
+        for k in self.full.order:
+            p = position_of(k)
+            if p not in node_for_pos or self.reach[k] > self.reach[node_for_pos[p]]:
+                node_for_pos[p] = k
+        level_reach = by_position(level.reach)
+        for p in sorted(set(pinned)):
+            if p in node_for_pos:
+                k = node_for_pos[p]
+                own_sans = [san(p, m) for m in sorted(self.full.transitions.get(k, {}))] if k in self.full.own else []
+                pinned_rows.append(
+                    dict(
+                        position=p,
+                        line=routes[k][0],
+                        reach=level_reach.get(p, 0.0),
+                        own_move_san=' / '.join(own_sans),
+                        chapter_attribution=dict(source_ids=self.chapters_of(p, order)),
+                    )
+                )
         # Recorded moves you never play: alternatives that lost, and moves at positions games never reach.
         played = {
             (position_of(k), m)
@@ -788,6 +740,7 @@ class Coverage:
             cuts=cuts,
             dropped=dropped_rows,
             chapters=chapters,
+            pinned=pinned_rows,
             never_reached=len(own_moves - played),
         )
 
@@ -800,11 +753,11 @@ class Writer:
     games still reach it, so no kept move is lost. Chapters that add nothing to the chapters before them are left out.
     """
 
-    def __init__(self, coverage: Coverage, level: Level) -> None:
-        self.color = coverage.color
-        self.graph = coverage.graph
-        self.evidence = coverage.evidence
-        self.sparse = coverage.sparse
+    def __init__(self, budget_model: Budget, level: Level) -> None:
+        self.color = budget_model.color
+        self.graph = budget_model.graph
+        self.evidence = budget_model.evidence
+        self.sparse = budget_model.sparse
         repertoire = level.repertoire
         self.kept = {position_of(k) for k in repertoire.order}
         self.moves: dict[Position, set[str]] = {}
@@ -817,7 +770,7 @@ class Writer:
                 if target is not None:
                     self.arrivals.setdefault(position_of(target), []).append((level.reach[k], position_of(k), move))
         self.order = list(dict.fromkeys(position_of(k) for k in reversed(repertoire.order)))
-        self.transitions, self.roots = repertoire.transitions, coverage.roots
+        self.transitions, self.roots = repertoire.transitions, budget_model.roots
         self.policy = {
             position_of(k): {m: cast(float, w) for m, (_, w) in repertoire.transitions[k].items()}
             for k in repertoire.own
@@ -972,19 +925,14 @@ class Writer:
                 preserved_unverified=0,
                 nodes_changed=0,
             )
-        # A StringExporter keeps adding to its output, so each game gets its own.
         exported = [
             game.accept(chess.pgn.StringExporter(headers=True, variations=True, comments=True)) for game in written
         ]
         text = '\n\n'.join(exported) + '\n'
         return text, pgn_meta
 
-    def reproduces(self, text: str, coverage: Coverage, level: Level) -> bool:
-        """Whether the PGN, read back as a repertoire, plays exactly the trimmed repertoire and scores the same.
-
-        Moves are compared position by position: where a cut breaks a repetition loop, the trimmed repertoire keeps
-        the full one's loop occurrences while the PGN read back has plain positions, which play the same.
-        """
+    def reproduces(self, text: str, budget_model: Budget, level: Level) -> bool:
+        """Whether the PGN, read back as a repertoire, plays exactly the trimmed repertoire and scores the same."""
         stream = io.StringIO(text)
         games = []
         while (game := chess.pgn.read_game(stream)) is not None:
@@ -994,8 +942,8 @@ class Writer:
         if shape(transitions, self.roots) != shape(self.transitions, self.roots):
             return False
         order = topology(transitions, list(self.roots))
-        model = prepare(graph, transitions, order, self.color, coverage.evidence)
-        values = backward(model, order, empirical(model, self.color), coverage.sparse)
+        model = prepare(graph, transitions, order, self.color, budget_model.evidence)
+        values = backward(model, order, empirical(model, self.color), budget_model.sparse)
         root = sum((w * values[k] for k, w in self.roots.items()), np.zeros(8))
         return bool(np.allclose(root, level.root, atol=1e-12, rtol=0))
 
@@ -1152,26 +1100,25 @@ def apply_move_notations(
     return dict(enabled=True, applied=True, nodes_changed=nodes_changed, **counts)
 
 
-def goals(goal: int) -> list[int | None]:
-    """Every level compared, rarest last, then every line."""
-    return [*sorted({*GOALS, goal}), None]
+def budgets(budget: int, total: int) -> list[int | None]:
+    """Every budget compared: standard levels below `total`, your own budget, then every line."""
+    return [*sorted({*(b for b in BUDGETS if b < total), budget}), None]
 
 
 def analyze(
     path: str | Path,
     cache: str | Path = DEFAULT_CACHE,
-    goal: int = DEFAULT_GOAL,
+    budget: int = DEFAULT_BUDGET,
     order: str = DEFAULT_ORDER,
-    critical: Mapping[str, object] | bool | None = None,
     keep: Sequence[str | JsonObject] = (),
     store: str | Path | None = None,
     notations: bool = False,
 ) -> tuple[JsonObject, str]:
-    """The coverage comparison and the trimmed PGN text at `goal`."""
+    """The move-budget comparison and the trimmed PGN text at `budget`."""
+    budget = budget_from_config({CONFIG_KEY: budget})
     order = order_from_config({'chapter_order': order})
     analysis = AnalysisContext(path)
-    result = Coverage(analysis, cache)
-    critical_cfg = critical_config_from_config({CRITICAL_KEY: critical} if critical is not None else {})
+    result = Budget(analysis, cache)
     pinned = keep_from_config({KEEP_CONFIG_KEY: list(keep)}, result.graph) if keep else []
     ordering = order_chapters(
         analysis,
@@ -1179,51 +1126,49 @@ def analyze(
         order,
         (result.full.transitions, result.full.order, result.full.model, result.full.raw),
     )
-    rows, level_objects, base_chosen = [], [], None
-    for level_goal in goals(goal):
-        level = result.level(level_goal)
+    target_levels = budgets(budget, len(result.decisions))
+    snapshots = result.prune_trace(target_levels, pinned=pinned)
+    rows, level_objects, chosen = [], [], None
+    for level_budget in target_levels:
+        cut, marginal = snapshots[level_budget]
+        level = result.build_level(level_budget, cut, marginal)
         level_objects.append(level)
         rows.append(result.row(level))
-        if level_goal == goal:
-            base_chosen = level
-    assert base_chosen is not None
+        if level_budget == budget:
+            chosen = level
+    assert chosen is not None
     full = rows[-1]
     if full['dropped'] or full['leaving_earlier']:
         raise AssertionError('Every line must keep the whole repertoire')
-    chosen, protected = result.critical_protection(
-        base_chosen, critical_cfg, pinned, store=store, order=ordering['ids']
-    )
     writer = Writer(result, chosen)
     exclusions = analysis.manifest['configuration'].get('exclude', [])
     text, pgn = writer.write(analysis.source, exclusions, ordering['ids'], notations=notations, store=store)
     if not writer.reproduces(text, result, chosen):
         raise AssertionError('The trimmed PGN does not reproduce the trimmed repertoire')
-    analysis.require_source('coverage analysis')
+    analysis.require_source('budget analysis')
     color = analysis.saved['color']
-    details = result.details(chosen, ordering['ids'], levels=level_objects, base=base_chosen)
-    details['protected'] = protected
-    details['pgn'] = dict(pgn, path=f'{TRIMMED_DIRECTORY}/{pgn_name(color, goal)}')
+    details = result.details(chosen, ordering['ids'], levels=level_objects, pinned=pinned)
+    details['pgn'] = dict(pgn, path=f'{TRIMMED_DIRECTORY}/{pgn_name(color, budget)}')
     value: JsonObject = dict(
         color=color,
-        goal=goal,
+        budget=budget,
         chapter_order=ordering,
         levels=rows,
-        at_goal=details,
+        at_budget=details,
         validation=dict(
             costs_reproduce_change=True,
             every_line_reproduces_score=True,
             trimmed_pgn_reproduces_repertoire=True,
         ),
         manifest=analysis.companion_manifest(
-            coverage=dict(
-                goal=goal,
+            budget=dict(
+                budget=budget,
                 chapter_order=order,
-                critical_coverage=critical_cfg,
                 keep=pinned,
                 trimmed_pgn_notations=notations,
-                rule='keep positions where you are to move that games reach at least once in N games through kept '
-                'positions, plus criticality-protected and pinned positions with their routes; cut positions are '
-                'scored as unprepared replies with their parent table rows',
+                rule='iteratively prune the removable own-turn position (with everything it dominates) minimizing '
+                'expected posterior score loss per memorized move until kept moves fit within the budget; cut '
+                'positions are scored as unprepared replies with their parent table rows',
             )
         ),
     )
@@ -1233,37 +1178,30 @@ def analyze(
 def run(
     path: str | Path,
     cache: str | Path = DEFAULT_CACHE,
-    goal: int = DEFAULT_GOAL,
+    budget: int = DEFAULT_BUDGET,
     order: str = DEFAULT_ORDER,
-    critical: Mapping[str, object] | bool | None = None,
     keep: Sequence[str | JsonObject] = (),
     store: str | Path | None = None,
     notations: bool = False,
 ) -> JsonObject:
-    """Save the coverage analysis and the trimmed PGN, removing a trimmed PGN left from an earlier goal."""
-    value, text = analyze(path, cache, goal, order, critical=critical, keep=keep, store=store, notations=notations)
-    target = pgn_path(path, value['color'], goal)
+    """Save the move-budget analysis and the trimmed PGN, removing any trimmed PGN left from an earlier budget."""
+    value, text = analyze(path, cache, budget, order, keep=keep, store=store, notations=notations)
+    target = pgn_path(path, value['color'], budget)
     target.parent.mkdir(parents=True, exist_ok=True)
-    for old in target.parent.glob(f'{value["color"]}-1-in-*.pgn'):
+    for old in target.parent.glob(f'{value["color"]}-*.pgn'):
         if old != target:
             old.unlink()
     temporary = target.with_suffix('.pgn.tmp')
     temporary.write_text(text, encoding='utf-8', newline='\n')
     temporary.replace(target)
-    write_companion(path, 'coverage', value)
+    write_companion(path, 'budget', value)
     return value
 
 
-def configured_goal(color: str, config: str | Path | None = None) -> int:
-    """The goal in a configuration file, by default configs/<color>.json, or 1 in 300 without one."""
+def configured_budget(color: str, config: str | Path | None = None) -> int:
+    """The move budget in a configuration file, by default configs/<color>.json, or 250 without one."""
     path = Path(config) if config else Path(CONFIG.format(color))
-    return goal_from_config(load_config(path) if path.is_file() else {})
-
-
-def configured_critical(color: str, config: str | Path | None = None) -> JsonObject:
-    """Critical-line protection settings from configs/<color>.json, or defaults without one."""
-    path = Path(config) if config else Path(CONFIG.format(color))
-    return critical_config_from_config(load_config(path) if path.is_file() else {})
+    return budget_from_config(load_config(path) if path.is_file() else {})
 
 
 def configured_keep(color: str, config: str | Path | None = None) -> list[Any]:
@@ -1286,19 +1224,14 @@ def main() -> None:
     parser.add_argument('reports', nargs='+', type=Path, help='Saved score JSON files, with unchanged source PGNs')
     parser.add_argument('--cache', default=DEFAULT_CACHE)
     parser.add_argument(
-        '--goal',
+        '--budget',
         type=int,
-        help='Coverage goal N, 1 in N games (default: coverage_goal in configs/<color>.json, or 300)',
+        help='Move budget: maximum memorized moves (default: move_budget in configs/<color>.json, or 250)',
     )
     parser.add_argument(
         '--chapter-order',
         choices=ORDER_MODES,
         help='Chapter order: study or opening (default: chapter_order in configs/<color>.json, or study)',
-    )
-    parser.add_argument(
-        '--no-critical',
-        action='store_true',
-        help='Disable engine criticality protection (keep only positions meeting the reach goal and explicit pins)',
     )
     parser.add_argument(
         '--notations',
@@ -1311,33 +1244,33 @@ def main() -> None:
     try:
         for path in args.reports:
             color = json.loads(path.read_text(encoding='utf-8'))['color']
-            goal = goal_from_config({CONFIG_KEY: args.goal}) if args.goal is not None else configured_goal(color)
+            budget = (
+                budget_from_config({CONFIG_KEY: args.budget}) if args.budget is not None else configured_budget(color)
+            )
             order = args.chapter_order if args.chapter_order is not None else configured_order(color)
-            critical_cfg = configured_critical(color)
-            if args.no_critical:
-                critical_cfg['enabled'] = False
             keep_cfg = configured_keep(color)
             notations = args.notations if args.notations is not None else configured_notations(color)
             value = run(
                 path,
                 args.cache,
-                goal,
+                budget,
                 order,
-                critical=critical_cfg,
                 keep=keep_cfg,
                 store=args.store,
                 notations=notations,
             )
-            row = (value['at_goal'].get('protected') or {}).get('row') or next(
-                r for r in value['levels'] if r['goal'] == goal
-            )
+            row = next(r for r in value['levels'] if r['budget'] == budget)
             print(
-                f'{color}: 1 in {goal} games keeps {row["decisions"]:,} of {row["decisions"] + row["dropped"]:,} '
-                f'moves; trimmed PGN saved to {pgn_path(path, color, goal)}',
+                f'{color}: {budget:,}-move budget keeps {row["decisions"]:,} of '
+                f'{row["decisions"] + row["dropped"]:,} moves; trimmed PGN saved to {pgn_path(path, color, budget)}',
                 flush=True,
             )
     except (ValueError, FileNotFoundError) as exc:
-        parser.exit(1, f'Coverage analysis failed: {exc}\n')
+        parser.exit(1, f'Budget analysis failed: {exc}\n')
     from .render import update_report_outputs
 
     update_report_outputs(args.reports[-1])
+
+
+if __name__ == '__main__':
+    main()

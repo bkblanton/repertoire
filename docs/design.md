@@ -153,9 +153,9 @@ $$
 
 where $c$ is the evaluation in centipawns from your side, and mate counts as 1 or 0. The reports compare $E$ with database scores where preparation ends, use its changes to judge single moves, and audit full repertoires for unprepared opponent top moves (`pv0`), only-move tactics (via multi-PV or 1-ply child evaluations), and engine-above-database traps. A position without an evaluation stays missing. After an unprepared reply without one, the evaluation of the position before the reply, which assumes the opponent's best reply, is a lower bound, and is reported apart from evaluations.
 
-## Coverage goals
+## Move budgets
 
-A coverage goal of 1 in N games trims the repertoire to the positions games reach often enough to be worth learning (plus optional criticality-protected lines from engine evaluations and explicit `keep` pins, together with their routes). Positions are decided from the roots forward: a position where you are to move is kept when the probability arriving at it through kept positions is at least $1/N$ (or it is protected/pinned), and cut otherwise, and no probability flows past a cut. Inside a repetition loop a position is kept or cut as a whole. Roots and finished games are never cut, and positions reached only through a missing reply table are kept.
+A move budget of $M$ memorized moves trims the repertoire to maximize expected score within that budget. Starting from the full repertoire, greedy dominator-subtree pruning repeatedly removes the own-turn position $u$ (together with every own-turn position reachable only through $u$, the positions it dominates) minimizing expected posterior score loss per memorized move, evaluated with the same Dirichlet posterior and prior as alternative selection, stopping once kept decisions are at most $M$. Inside a repetition loop a position is kept or cut as a whole. Roots, finished games, positions reached only through a missing reply table, and explicit `keep` pins (along with their routes) are never cut.
 
 A cut position leaves the graph, so the opponent's move into it becomes a deviation, scored with its row in the parent table. The trimmed repertoire is then scored by the same model. Writing $f_e$ for the probability on an arrival $e$ into a cut position $c_e$ and $S(e)$ for that arrival's row score,
 

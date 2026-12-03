@@ -9,7 +9,7 @@ import httpx
 import pytest
 from helpers import cache_row, data, graph, position
 
-from repertoire import build, chapter_order, coverage
+from repertoire import budget, build, chapter_order
 from repertoire import score as cli
 from repertoire.context import AnalysisContext
 
@@ -318,7 +318,8 @@ def test_opening_order_in_build_reports_trimmed_pgn_and_compare(tmp_path, monkey
         position('e4 e5 Nf3'): [('b8c6', 300, 0, 300)],
         position('e4 e6 d4'): [('d7d5', 150, 0, 150)],
         position('e4 d6 d4'): [('g8f6', 50, 0, 50)],
-        position('e4 e5 Nf3 Nc6 Bb5'): [('a7a6', 150, 0, 150)],
+        position('e4 e5 Nf3 Nc6 Bb5'): [('a7a6', 180, 0, 120)],
+        position('e4 e6 d4 d5 Nd2'): [('g8f6', 90, 0, 60)],
         position('e4 e5 Nf3 Nc6 Bc4'): [('f8c5', 200, 0, 100)],
     }
     for k in all_nodes:
@@ -327,7 +328,7 @@ def test_opening_order_in_build_reports_trimmed_pgn_and_compare(tmp_path, monkey
         cache_row(cache, k, data(*totals, rows))
 
     configs = {color: tmp_path / f'{color}.config.json' for color in ('white', 'black')}
-    configs['white'].write_text(json.dumps({'policy': {}, 'coverage_goal': 100}), encoding='utf-8')
+    configs['white'].write_text(json.dumps({'policy': {}, 'move_budget': 100}), encoding='utf-8')
     configs['black'].write_text(json.dumps({'policy': {}}), encoding='utf-8')
     comparisons = tmp_path / 'comparisons.json'
     comparisons.write_text(
@@ -349,20 +350,20 @@ def test_opening_order_in_build_reports_trimmed_pgn_and_compare(tmp_path, monkey
 
     run()
     # In study order: Rare Pirc is W1, French is W2, Open Games is W3.
-    trimmed_study = (tmp_path / 'trimmed' / 'white-1-in-100.pgn').read_text(encoding='utf-8')
+    trimmed_study = (tmp_path / 'trimmed' / 'white-100-moves.pgn').read_text(encoding='utf-8')
     assert [g.headers['ChapterName'] for g in chess_games(trimmed_study)] == ['Rare Pirc', 'French', 'Open Games']
     assert '# W1. Rare Pirc' in (tmp_path / 'chapters' / 'W1.md').read_text(encoding='utf-8')
     assert '[W3](../chapters/W3.md)' in (tmp_path / 'comparisons' / 'italian.md').read_text(encoding='utf-8')
     assert 'Chapters are ordered by opening line' not in (tmp_path / 'report.md').read_text(encoding='utf-8')
     score_bytes = (tmp_path / 'data' / 'white.json').read_bytes()
 
-    # Switch White to chapter_order: "opening" -> only white.coverage, comparison.italian and render should rebuild.
+    # Switch White to chapter_order: "opening" -> only white.budget, comparison.italian and render should rebuild.
     configs['white'].write_text(
-        json.dumps({'policy': {}, 'coverage_goal': 100, 'chapter_order': 'opening'}), encoding='utf-8'
+        json.dumps({'policy': {}, 'move_budget': 100, 'chapter_order': 'opening'}), encoding='utf-8'
     )
     reordered = run()
     assert {s['step'] for s in reordered['steps'] if s['status'] == 'built'} == {
-        'white.coverage',
+        'white.budget',
         'comparison.italian',
         'render',
     }
@@ -370,7 +371,7 @@ def test_opening_order_in_build_reports_trimmed_pgn_and_compare(tmp_path, monkey
     assert json.loads(score_bytes)['manifest']['configuration'] == {'policy': {}}
 
     # Trimmed PGN is now Open Games (60%), French (30%), Rare Pirc (10%).
-    trimmed_opening = (tmp_path / 'trimmed' / 'white-1-in-100.pgn').read_text(encoding='utf-8')
+    trimmed_opening = (tmp_path / 'trimmed' / 'white-100-moves.pgn').read_text(encoding='utf-8')
     assert [g.headers['ChapterName'] for g in chess_games(trimmed_opening)] == ['Open Games', 'French', 'Rare Pirc']
 
     # Chapter pages, navigation, tables, glossary note, and comparison link all reflect the new order.
@@ -389,33 +390,33 @@ def test_opening_order_in_build_reports_trimmed_pgn_and_compare(tmp_path, monkey
     assert '[W1](../chapters/W1.md)' in (tmp_path / 'comparisons' / 'italian.md').read_text(encoding='utf-8')
     check_links(tmp_path)
 
-    # Changing only coverage_goal keeps the chapter order IDs unchanged, so comparison.italian is reused.
+    # Changing only move_budget keeps the chapter order IDs unchanged, so comparison.italian is reused.
     configs['white'].write_text(
-        json.dumps({'policy': {}, 'coverage_goal': 5, 'chapter_order': 'opening'}), encoding='utf-8'
+        json.dumps({'policy': {}, 'move_budget': 5, 'chapter_order': 'opening'}), encoding='utf-8'
     )
-    goal_only = run()
-    assert {s['step'] for s in goal_only['steps'] if s['status'] == 'built'} == {'white.coverage', 'render'}
-    # At 1 in 5 (20%), Rare Pirc (10%) is cut to 1.e4, which Open Games before it already covers, so it is left out.
-    trimmed_cut = (tmp_path / 'trimmed' / 'white-1-in-5.pgn').read_text(encoding='utf-8')
+    budget_only = run()
+    assert {s['step'] for s in budget_only['steps'] if s['status'] == 'built'} == {'white.budget', 'render'}
+    # At 5 moves (1.e4 + Open Games + French), Rare Pirc (0 gain) is cut to 1.e4, which Open Games covers.
+    trimmed_cut = (tmp_path / 'trimmed' / 'white-5-moves.pgn').read_text(encoding='utf-8')
     assert [g.headers['ChapterName'] for g in chess_games(trimmed_cut)] == ['Open Games', 'French']
-    cov_data = json.loads((tmp_path / 'data' / 'white.coverage.json').read_text(encoding='utf-8'))
-    assert cov_data['at_goal']['pgn']['chapters_left_out'] == ['rare']
+    bud_data = json.loads((tmp_path / 'data' / 'white.budget.json').read_text(encoding='utf-8'))
+    assert bud_data['at_budget']['pgn']['chapters_left_out'] == ['rare']
 
 
-def test_coverage_standalone_respects_order_override(tmp_path, monkeypatch):
+def test_budget_standalone_respects_order_override(tmp_path, monkeypatch):
     pgn = (
         '[ChapterURL "https://lichess.org/study/w/rare"]\n[ChapterName "Rare"]\n\n1. e4 d6 2. d4 *\n\n'
         '[ChapterURL "https://lichess.org/study/w/common"]\n[ChapterName "Common"]\n\n1. e4 e5 2. Nf3 *'
     )
     tables = {position('e4'): [('e7e5', 400, 0, 400), ('d7d6', 100, 0, 100)]}
     score_path, cache = score_pgn(tmp_path, monkeypatch, pgn, tables)
-    study_cov, study_text = coverage.analyze(score_path, cache, goal=100, order='study')
-    open_cov, open_text = coverage.analyze(score_path, cache, goal=100, order='opening')
-    assert study_cov['chapter_order'] == {'mode': 'study', 'ids': ['rare', 'common']}
-    assert open_cov['chapter_order'] == {'mode': 'opening', 'ids': ['common', 'rare']}
+    study_bud, study_text = budget.analyze(score_path, cache, budget=100, order='study')
+    open_bud, open_text = budget.analyze(score_path, cache, budget=100, order='opening')
+    assert study_bud['chapter_order'] == {'mode': 'study', 'ids': ['rare', 'common']}
+    assert open_bud['chapter_order'] == {'mode': 'opening', 'ids': ['common', 'rare']}
     assert [g.headers['ChapterName'] for g in chess_games(study_text)] == ['Rare', 'Common']
     assert [g.headers['ChapterName'] for g in chess_games(open_text)] == ['Common', 'Rare']
-    assert [c['id'] for c in open_cov['at_goal']['chapters']] == ['common', 'rare']
+    assert [c['id'] for c in open_bud['at_budget']['chapters']] == ['common', 'rare']
 
 
 def test_transposing_entry_keeps_multi_entry_chapter_under_dag_common_ancestor(tmp_path, monkeypatch):
