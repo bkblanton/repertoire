@@ -29,12 +29,10 @@ from .markdown import Cell, SourceCell, about, drop_uniform, report_navigation, 
 from .sections import (
     NO_EVALUATIONS,
     alternatives_section,
-    branch_spread_section,
     budget_section,
     budget_sentence,
     chapter_budget_section,
     chapter_main_opening_line,
-    chapter_openings_section,
     character_section,
     common_positions_for_scope,
     common_positions_section,
@@ -55,7 +53,6 @@ from .sections import (
     overview_notes,
     rating_correlations_section,
     snapshot_notes,
-    strengths_section,
     transpositions_section,
     vulnerabilities_section,
 )
@@ -231,16 +228,12 @@ def chapter_page(
         ('edge', 'Where your edge comes from'),
         ('exits', 'Where preparation ends'),
         ('common-positions', 'Most common positions'),
-        ('openings', 'Openings reached'),
         ('vulnerabilities', 'Vulnerabilities'),
-        ('strengths', 'Strengths'),
         ('engine', 'Engine view'),
         ('transpositions', 'Transpositions'),
         ('budget', 'Move budget'),
-        ('gaps', 'Equivalent gap reach'),
         ('prepared-depth', 'Prepared-depth distribution'),
-        ('spread', 'Branch score spread'),
-        ('character', 'Preparation, replies, and resulting positions'),
+        ('character', 'Preparation reuse'),
     ]
     text = [
         f'<a id="{anchor}"></a>',
@@ -325,9 +318,7 @@ def chapter_page(
     if char and 'reuse' in char:
         facts.append(
             f"**Preparation:** {char['reuse']['reachable_distinct_decisions']:,} own decisions to know; "
-            f"{number(char['predictability']['effective_replies'], 1)} effective opponent replies; "
-            f"{number(char['position_profiles']['all']['effective_pawn_structures'], 1)} effective pawn structures "
-            'where preparation ends.'
+            f"{number(char['predictability']['effective_replies'], 1)} effective opponent replies."
         )
     facts.append(
         f"**Gaps:** adds {gap_percentage(chapter.get('gap_coverage'), weighted=True)} to the "
@@ -352,19 +343,9 @@ def chapter_page(
     text += common_positions_for_scope(
         char or {'id': cid}, refs, position_top, level='##', anchor=f'{anchor}-common-positions'
     )
-    text += chapter_openings_section(bundle, cid, refs, max(chapter_top, 10), f'{anchor}-openings')
     text += vulnerabilities_section(
         vulnerabilities.get(cid), refs, chapter_top, level='##', anchor=f'{anchor}-vulnerabilities'
     ) or section('## Vulnerabilities', f'{anchor}-vulnerabilities') + ['Vulnerability analysis pending.', '']
-    text += strengths_section(
-        vulnerabilities.get(cid),
-        char,
-        refs,
-        chapter_top,
-        level='##',
-        sparse_threshold=r['manifest']['sparse_threshold'],
-        anchor=f'{anchor}-strengths',
-    ) or section('## Strengths', f'{anchor}-strengths') + ['Strength analysis pending.', '']
     text += engine_section(bundle, refs, chapter_top, level='##', anchor=f'{anchor}-engine', scope_id=cid) or section(
         '## Engine view', f'{anchor}-engine'
     ) + ['Engine analysis pending.', '']
@@ -378,13 +359,9 @@ def chapter_page(
     text += chapter_budget_section(
         bundle, cid, refs, max(chapter_top, 10), level='##', anchor=f'{anchor}-budget'
     ) or section('## Move budget', f'{anchor}-budget') + ['Move budget analysis pending.', '']
-    text += gap_section(char, level='##', refs=refs, top=chapter_top, anchor=f'{anchor}-gaps')
     text += depth_section(preparation.get(cid), level='##', anchor=f'{anchor}-prepared-depth')
-    text += branch_spread_section(char, level='##', anchor=f'{anchor}-spread') or section(
-        '## Branch score spread', f'{anchor}-spread'
-    ) + ['Branch spread pending.', '']
-    text += character_section(char, refs, chapter_top, level='##', anchor=f'{anchor}-character') or section(
-        '## Preparation, replies, and resulting positions', f'{anchor}-character'
+    text += character_section(char, level='##', anchor=f'{anchor}-character') or section(
+        '## Preparation reuse', f'{anchor}-character'
     ) + ['Character analysis pending.', '']
     return text
 
@@ -453,46 +430,38 @@ def full_report(
         text += exits_section(characters.get('overall'), refs, top, anchor=f'{color}-exits')
         text += common_positions_section([b], position_top)
         text += openings_section(b, refs)
-        text += vulnerabilities_section(b.get('vulnerabilities', {}).get('overall'), refs, top)
-        text += strengths_section(
-            b.get('vulnerabilities', {}).get('overall'),
-            characters.get('overall'),
-            refs,
-            top,
-            sparse_threshold=r['manifest']['sparse_threshold'],
+        text += vulnerabilities_section(
+            b.get('vulnerabilities', {}).get('overall'), refs, top, anchor=f'{color}-vulnerabilities'
         )
         text += engine_section(b, refs, top, anchor=f'{color}-engine')
         text += transpositions_section(b, refs, top, anchor=f'{color}-transpositions')
         text += effort_section(b, refs, top, anchor=f'{color}-effort')
         text += budget_section(b, refs, top, anchor=f'{color}-budget')
-        text += gap_section(characters.get('overall'), refs=refs, top=top)
+        text += gap_section(characters.get('overall'), anchor=f'{color}-equivalent-gap-reach')
         text += depth_section(preparation.get('overall'), anchor=f'{color}-prepared-depth')
-        text += branch_spread_section(characters.get('overall'))
-        text += character_section(characters.get('overall'), refs, min(top, 5))
+        text += character_section(characters.get('overall'), anchor=f'{color}-character')
+        interval = o.get('posterior', {}).get('credible_interval_95')
+        stopping_parts = [f"{percentage(v)} {k.replace('_', ' ')}" for k, v in o['masses'].items() if v > 0]
+        interval_text = ' to '.join(map(percentage, interval)) if interval else 'unavailable'
+        evidence_lines = [
+            f'- **Approximate 95% score interval:** {interval_text}'
+            + (f'; conditional score bounds {span(o["conditional_bounds"])}' if o['unresolved_mass'] else '')
+            + '.',
+            f"- **Sparse evidence:** {percentage(o['sparse_mass'])} of games; "
+            f"sparse-evidence range {' to '.join(map(percentage, o['sparse_sensitivity']))}.",
+        ]
+        if o['unresolved_mass']:
+            evidence_lines.append(f"- **Unresolved probability:** {percentage(o['unresolved_mass'])}.")
+        if stopping_parts:
+            evidence_lines.append(f"- **How games end in the model:** {', '.join(stopping_parts)}.")
         text += [
             '### Score and evidence limits',
             '',
             f'How far the score could move with more evidence, and how games end in the model. {about("evidence")}.',
             '',
+            *evidence_lines,
+            '',
         ]
-        interval = o.get('posterior', {}).get('credible_interval_95')
-        text += table(
-            ['Measure', 'Value'],
-            [
-                [
-                    'Approximate 95% score interval',
-                    ' to '.join(map(percentage, interval)) if interval else 'unavailable',
-                ],
-                ['Unresolved probability', percentage(o['unresolved_mass'])],
-                ['Conditional score bounds', span(o['conditional_bounds'])],
-                ['Sparse probability', percentage(o['sparse_mass'])],
-                ['Sparse-evidence range', ' to '.join(map(percentage, o['sparse_sensitivity']))],
-            ],
-        )
-        text += table(
-            ['Stopping type', 'Probability'],
-            [[k.replace('_', ' ').capitalize(), percentage(v)] for k, v in o['masses'].items()],
-        )
         text += section('### Uncertainty priorities and prior sensitivity', f'{color}-uncertainty-prior-sensitivity')
         text += [
             'Where more database games would narrow the score most, and how the score responds to the prior. '

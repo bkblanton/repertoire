@@ -414,8 +414,10 @@ def decision_section(d: JsonObject, data: JsonObject, page: str | Path) -> list[
                     [[linked(g['line'], g['position']), percentage(g['reach']), percentage(g['score'])] for g in gaps],
                 ),
             ]
-        summary = f"Replies to {escape(option['label'])}" + (' (yours)' if option['source'] == 'repertoire' else '')
-        text += ['<details>', f'<summary>{summary}</summary>', '', *body, '</details>', '']
+        heading = f"**Replies to {escape(option['label'])}" + (
+            ' (yours)**' if option['source'] == 'repertoire' else '**'
+        )
+        text += [heading, '', *body]
     return text
 
 

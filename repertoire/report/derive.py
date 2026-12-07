@@ -1,4 +1,4 @@
-"""Display rows derived from saved analyses: combined colors, exit points and position contributions."""
+"""Display rows derived from saved analyses: combined colors and exit points."""
 
 from collections.abc import Iterable, Sequence
 from typing import cast
@@ -95,30 +95,6 @@ def unanswered_position(row: JsonObject, color: str) -> bool:
         bool(row.get('unprepared_origins'))
         or row['kind'] == 'unprepared_reply'
         or (row['kind'] == 'theory_leaf' and row['to_move'] == color)
-    )
-
-
-def position_contributions(scope: JsonObject | None, color: str, sparse_threshold: int = 30) -> list[JsonObject]:
-    """Score carried through every reached board; nested rows are not additive."""
-    rows: list[JsonObject] = []
-    for row in visible_positions(scope):
-        unanswered = unanswered_position(row, color)
-        value = row.get('database_score' if unanswered else 'repertoire_score')
-        if value is None:
-            continue
-        counts = [r.get('games') for r in row.get('unprepared_origins', [])] or [row.get('games')]
-        sparse = row.get('sparse', False) or any(n is None or n < sparse_threshold for n in counts)
-        rows.append(
-            dict(
-                row,
-                score=value,
-                score_basis='database' if unanswered else 'repertoire',
-                contribution_pp=100 * row['reach'] * value,
-                sparse=sparse,
-            )
-        )
-    return sorted(
-        rows, key=lambda r: (-r['contribution_pp'], -r['reach'], len(r['line'].split()), r['line'], r['position'])
     )
 
 

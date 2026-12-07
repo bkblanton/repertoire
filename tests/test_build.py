@@ -9,7 +9,6 @@ from helpers import cache_row, data, position
 
 from repertoire import build, evals, render
 from repertoire.board_cache import geometry, owner_outcome
-from repertoire.character import board_fingerprint
 from repertoire.explorer import Explorer
 from repertoire.graph import Graph, Node, key, parse, resolve
 from repertoire.preparation import chess_facts
@@ -48,12 +47,6 @@ def test_shared_geometry_preserves_legal_moves_terminals_and_graph_membership():
     evidence = {root: data(50, 0, 50, [('e7e5', 50, 0, 50)])}
     assert chess_facts(lone, chess.WHITE, evidence)[root]['possible_targets'] == set()
     assert after in chess_facts(joined, chess.WHITE, evidence)[root]['possible_targets']
-    first = board_fingerprint(root, chess.WHITE)
-    first[0]['queens'] = 'mutated'
-    first[1]['own_isolated'] = 'mutated'
-    second = board_fingerprint(root, chess.WHITE)
-    assert second[0]['queens'] == 'both queens'
-    assert second[1].get('own_isolated') != 'mutated'
 
 
 def test_deferred_render_is_scoped_and_standalone_remains_eager(monkeypatch):
@@ -236,9 +229,7 @@ def test_presentation_change_only_renders_and_missing_analysis_rebuilds_dependan
     recovered = run()
     assert {s['step'] for s in recovered['steps'] if s['status'] == 'built'} == {
         'black.character',
-        'black.ratings',
         'black.insights',
-        'rating-correlations',
         'render',
     }
 

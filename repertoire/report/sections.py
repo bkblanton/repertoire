@@ -16,7 +16,6 @@ from .derive import (
     combined_overall,
     exit_points,
     non_sparse_rows,
-    position_contributions,
     unanswered_position,
     visible_positions,
 )
@@ -24,12 +23,8 @@ from .format import (
     _display,
     bounded,
     bounded_delta_per_depth,
-    bounded_delta_points,
-    bounded_depth,
     bounded_score,
     centipawn_equivalent,
-    count,
-    delta_per_depth_bounds,
     elo_equivalent,
     engine_mean,
     escape,
@@ -59,8 +54,6 @@ from .links import Chapters, analysis_url, bundle_refs, exit_reply, linked_line
 from .markdown import Cell, SourceCell, about, drop_uniform, section, table
 from .tables import (
     opening_table,
-    own_move_table,
-    position_contribution_table,
     position_games,
     position_label,
     reply_table,
@@ -190,8 +183,6 @@ def snapshot_notes(bundles: Sequence[Bundle]) -> list[str]:
 def gap_section(
     scope: JsonObject | None,
     level: str = '###',
-    refs: Chapters | None = None,
-    top: int = 10,
     anchor: str | None = None,
 ) -> list[str]:
     metrics = (scope or {}).get('gap_coverage')
@@ -213,107 +204,22 @@ def gap_section(
             'The displayed range bounds the missing response data; it is not a sampling confidence interval.',
             '',
         ]
-    priorities = (scope or {}).get('gap_priorities', {})
-    positions = {r['position']: r for r in (scope or {}).get('positions', [])}
-    selected = priorities.get('priorities', [])[:top]
-    if selected and refs is not None:
-        refs = refs.for_scope(cast(JsonObject, scope).get('id'))
-        rows: list[list[str]] = []
-        for priority in selected:
-            row = positions[priority['position']]
-            rows.append(
-                [
-                    refs.position_cell(row),
-                    refs.sources(row),
-                    percentage(priority['reach']),
-                    percentage(priority['repeat_probability_share']),
-                    percentage(row.get('database_score')),
-                    position_games(row),
-                    rating_cell(row.get('opponent_rating')),
-                ]
-            )
-        text += [
-            '**Gaps driving repeat encounters**',
-            '',
-            *table(
-                [
-                    'First-gap position',
-                    'Chapter source',
-                    position_reach_label(cast(JsonObject, scope)),
-                    'Repeat-gap share',
-                    'Database score',
-                    'Games',
-                    'Opponent rating',
-                ],
-                rows,
-            ),
-            f"These {len(selected)} gaps account for "
-            f"**{percentage(selected[-1]['cumulative_repeat_probability_share'])}** "
-            f"of repeat-gap probability ({priorities['share_basis']}). "
-            f"{about('gap-priorities', 'Gap priority definition')}.",
-            '',
-        ]
     return text
 
 
-def branch_spread_section(scope: JsonObject | None, level: str = '###', anchor: str | None = None) -> list[str]:
-    spread = (scope or {}).get('branch_score_spread')
-    if not spread:
-        return []
-    return [
-        *section(f'{level} Branch score spread', anchor),
-        'How much expected scores differ between the branches of your preparation, including later replies. '
-        'Outcome volatility also counts how much game results vary once preparation ends. '
-        f'{about("spread")}.',
-        '',
-        *table(
-            ['Measure', 'Value'],
-            [['Total branch spread', spread_display(spread, False)]]
-            + [
-                [name, bounded(spread.get(field), spread.get(f'{field}_bounds'))]
-                for name, field in (
-                    ('Between stopping positions', 'between_position_deviation'),
-                    ('Between arrival cohorts at the same position', 'within_position_deviation'),
-                )
-            ]
-            + [
-                [
-                    'Outcome volatility (0%-100%)',
-                    bounded(
-                        4 * spread['outcome_variance'] if spread.get('outcome_variance') is not None else None,
-                        [4 * b for b in spread['outcome_variance_bounds']]
-                        if spread.get('outcome_variance_bounds')
-                        else None,
-                    ),
-                ],
-                [
-                    'Branch share of outcome variance',
-                    percentage(spread['variance'] / spread['outcome_variance'])
-                    if spread.get('outcome_variance') and spread.get('variance') is not None
-                    else bounded(None, spread['branch_share_bounds'])
-                    if spread.get('branch_share_bounds')
-                    else 'n/a',
-                ],
-            ],
-        ),
-    ]
-
-
 def character_section(
-    scope: JsonObject | None, refs: Chapters, top: int, level: str = '###', anchor: str | None = None
+    scope: JsonObject | None, level: str = '###', anchor: str | None = None
 ) -> list[str]:
     if not scope or 'reuse' not in scope:
         return []
-    refs = refs.for_scope(scope.get('id'))
     reuse, p = scope['reuse'], scope['predictability']
-    profile = scope['position_profiles']['all']
     text = [
-        *section(f'{level} Preparation, replies, and resulting positions', anchor),
-        f"**{reuse['reachable_distinct_decisions']:,} distinct own decisions**, "
-        f"**{number(p['effective_replies'], 1)} effective opponent replies**, and "
-        f"**{number(profile['effective_pawn_structures'], 1)} effective pawn structures** where preparation ends. "
+        *section(f'{level} Preparation reuse', anchor),
+        f"**{reuse['reachable_distinct_decisions']:,} distinct own decisions** and "
+        f"**{number(p['effective_replies'], 1)} effective opponent replies**. "
         f"Reply data cover {percentage(p['recorded_reply_coverage'])} of reached opponent opportunities; "
-        f"{percentage(p['sparse_recorded_opportunity_fraction'])} of recorded opportunities have sparse samples.",
+        f"{percentage(p['sparse_recorded_opportunity_fraction'])} of recorded opportunities have sparse samples. "
+        f'{about("reuse")} · {about("effective-replies")}.',
         '',
     ]
     text += table(
@@ -328,73 +234,7 @@ def character_section(
             for row in reuse['curve']
         ],
     )
-    text += ['Opponent positions with the widest choice of replies, weighted by reach:', '']
-    text += table(
-        [
-            'Position',
-            'Chapter source',
-            'Reach',
-            'Effective replies',
-            'Most common reply',
-            'Games',
-            'Opponent rating',
-        ],
-        [
-            [
-                refs.position_cell(r),
-                refs.sources(r),
-                percentage(r['reach']),
-                number(r['effective_replies'], 1),
-                _common_reply(r['replies'][0]) if r['replies'] else 'unavailable',
-                count(r['recorded_reply_observations']) + (' *' if r['sparse'] else ''),
-                opponent_rating(r.get('opponent_rating')),
-            ]
-            for r in p['positions'][:top]
-        ],
-    )
-    text += ['The positions where preparation ends:', '']
-    features: list[list[str]] = []
-    for name in ('queens', 'king_placement'):
-        features.extend(
-            [escape(r['value']).capitalize(), percentage(r['probability'])]
-            for r in profile['distributions'].get(name, [])
-        )
-    from ..character import FEATURE_LABELS
-
-    features.extend([FEATURE_LABELS[name], percentage(value)] for name, value in profile['features'].items())
-    text += table(['Feature', 'Share of stopping positions'], features)
-    text += table(
-        ['Stopping type', 'Probability'],
-        [
-            [kind.replace('_', ' ').capitalize(), percentage(sub['scope_mass'])]
-            for kind, sub in scope['position_profiles'].items()
-            if kind != 'all'
-        ],
-    )
-    text += table(
-        ['Frequent pawn structure', 'Share', 'Example route', 'Chapter source', 'Example opponent rating']
-        + (['Group opponent rating'] if scope.get('id') != 'overall' else []),
-        [
-            [
-                escape(r['value']),
-                percentage(r['probability']),
-                linked_line(r['example_line'], r.get('example_position'), refs.color),
-                refs.sources(
-                    {'position': r.get('example_position'), 'chapter_attribution': r.get('example_chapter_attribution')}
-                ),
-                opponent_rating(r.get('opponent_rating')),
-            ]
-            + ([opponent_rating(r.get('group_opponent_rating'))] if scope.get('id') != 'overall' else [])
-            for r in profile['distributions'].get('pawn_structure', [])[:top]
-        ],
-    )
     return text
-
-
-def _common_reply(reply: JsonObject) -> str:
-    text = escape(reply['san']) + ' (' + percentage(reply['probability_given_recorded_reply']) + ')'
-    difference = rating_difference(reply.get('opponent_rating'))
-    return text if difference.startswith(('n/a', 'unavailable')) else f'{text}<br>{difference} rating vs parent'
 
 
 def vulnerabilities_section(
@@ -405,9 +245,8 @@ def vulnerabilities_section(
     refs = refs.for_scope(scope.get('id'))
     text = [
         *section(f'{level} Vulnerabilities', anchor),
-        'Drag is how far a move lowers the expected score. Opponent replies rank by weighted drag, which '
-        'also counts how often they come up; your moves rank by drag against the database score of the position '
-        f'they are played from. Rows overlap, so do not add them. {about("drag")}.',
+        'Drag is how far an opponent reply lowers the expected score. Replies rank by weighted drag, which '
+        f'also counts how often they come up. Rows overlap, so do not add them. {about("drag")}.',
         '',
     ]
     for prepared, name in ((False, 'Unprepared opponent replies'), (True, 'Prepared opponent replies')):
@@ -417,60 +256,10 @@ def vulnerabilities_section(
         if not rows:
             continue
         text += [f'**{name}**', '', *reply_table(rows, scope, refs, prepared)]
-    rows = non_sparse_rows(scope.get('rankings', {}).get('own', []))[:top]
-    if rows:
-        text += [
-            '**Your moves**',
-            '',
-            'Drag = database score of the position − repertoire score after your move. '
-            'Gain split shows how much comes from the move itself and how much from later preparation.',
-            '',
-        ]
-        text += own_move_table(rows, scope, refs)
     if scope.get('unresolved_rows'):
         text += [
             f"{len(scope['unresolved_rows'])} reachable comparisons remain "
             "unresolved and are excluded from these rankings.",
-            '',
-        ]
-    return text
-
-
-def strengths_section(
-    moves: JsonObject | None,
-    positions: JsonObject | None,
-    refs: Chapters,
-    top: int,
-    level: str = '###',
-    sparse_threshold: int = 30,
-    anchor: str | None = None,
-) -> list[str]:
-    if not moves and not positions:
-        return []
-    text = section(f'{level} Strengths', anchor)
-    rows = non_sparse_rows((moves or {}).get('strengths', []))[:top]
-    if rows:
-        text += [
-            '**Your strongest moves**',
-            '',
-            'Gain = repertoire score after your move − database score of the position.',
-            '',
-        ]
-        text += own_move_table(rows, cast(JsonObject, moves), refs, strongest=True)
-    rows = non_sparse_rows(position_contributions(positions, refs.color, sparse_threshold))[:top]
-    if rows:
-        text += [
-            '**Positions contributing the most to the repertoire score**',
-            '',
-            'Contribution = reach × score, in percentage points of the overall score, for prepared positions and '
-            f'unprepared replies. Rows overlap, so do not add them. {about("contribution")}.',
-            '',
-        ]
-        text += position_contribution_table(rows, cast(JsonObject, positions), refs)
-    elif positions is not None and 'positions' not in positions:
-        text += [
-            'Position contributions are unavailable in the saved results. '
-            'Regenerate the character analysis to include this ranking.',
             '',
         ]
     return text
@@ -555,8 +344,8 @@ def edge_section(
     text = [
         *section(f'{level} Where your edge comes from', anchor),
         'The delta splits into parts that add up. Each of your moves earns how often you play it times its move '
-        'gain: the database score after the move minus the database score of the position. Unlike the gains in '
-        'the strengths tables, these do not overlap. Move orders at transpositions account for the database '
+        'gain: the database score after the move minus the database score of the position. Unlike full continuation '
+        'gains, these do not overlap. Move orders at transpositions account for the database '
         'pooling every move order into a position while your repertoire arrives in its own proportions. '
         f'{about("edge")}.',
         '',
@@ -621,10 +410,12 @@ def effort_section(
         return []
     rows = {r['id']: r for r in scope.get('all_signed_rows', [])}
     color = refs.color
+    edge_resolved = (scope.get('edge') or {}).get('status') == Status.RESOLVED
+    edge_ref = f'[where your edge comes from](#{color}-edge)' if edge_resolved else 'where your edge comes from'
     text = [
         *section(f'{level} Effort and value', anchor),
-        'What your preparation earns for the moves it takes to know. Edge is the same as in '
-        f'[where your edge comes from](#{color}-edge). {about("effort")}.',
+        f'What your preparation earns for the moves it takes to know. Edge is the same as in {edge_ref}. '
+        f'{about("effort")}.',
         '',
     ]
     chapters = [c for c in effort.get('chapters', []) if c.get('edge_pp') is not None and c['decisions']]
@@ -645,70 +436,6 @@ def effort_section(
                         weighted(c['edge_per_decision_pp'], signed=True),
                     ]
                     for c in sorted(chapters, key=lambda c: (-c['edge_per_decision_pp'], c['id']))
-                ],
-            ),
-        ]
-    per_depth_rows: list[tuple[float, str, list[Cell]]] = []
-    for c in bundle['report']['chapters']:
-        s, base = c['score'], c.get('entry_baseline', {})
-        after, before, after_bounds = s.get('raw_empirical_score'), base.get('raw_score'), score_bounds(s)
-        pd = s.get('prepared_depth')
-        value, per_bounds, _ = delta_per_depth_bounds(after, before, after_bounds, pd)
-        if value is None and per_bounds is None:
-            continue
-        if value is not None:
-            sort_value = value
-        else:
-            assert per_bounds is not None
-            sort_value = (per_bounds[0] + per_bounds[1]) / 2
-        per_depth_rows.append(
-            (
-                sort_value,
-                c['id'],
-                [
-                    refs.label(c['id'], True),
-                    percentage(s.get('entry_probability')),
-                    bounded_delta_points(after, before, after_bounds),
-                    bounded_depth(pd),
-                    bounded_delta_per_depth(after, before, after_bounds, pd),
-                ],
-            )
-        )
-    if per_depth_rows:
-        per_depth_rows.sort(key=lambda item: (-item[0], item[1]))
-        text += [
-            '**Chapters by delta per prepared depth**',
-            '',
-            "A chapter's delta divided by its expected prepared depth (opponent moves answered), among games that "
-            'enter the chapter. Unlike edge per move, this ignores how often the chapter comes up and how wide its '
-            'tree is; shallow chapters can rank high from a single move.',
-            '',
-            *table(
-                ['Chapter', 'Chapter reach', 'Delta', 'Prepared depth', 'Per depth'],
-                [row for _, _, row in per_depth_rows],
-            ),
-        ]
-    pruning = [rows[i] for i in effort.get('pruning', []) if i in rows][:top]
-    if pruning:
-        text += [
-            '**Lines to consider pruning**',
-            '',
-            'Each row is one of your moves with every move that can only be reached through it. Value is what '
-            'dropping them would lose, reach × gain, and rows are ranked by value per move. Rows do not overlap. '
-            f'Lines with at least {effort["prune_min_decisions"]} moves are shown; moves that lose score on their '
-            f'own are in [vulnerabilities](#{color}-vulnerabilities).',
-            '',
-            *table(
-                ['Line', 'Chapter source', 'Move reach', 'Moves', 'Value'],
-                [
-                    [
-                        refs.move_cell(r),
-                        refs.sources(r),
-                        reach_cell(r['branch_reach']),
-                        f"{r['decisions_dropped']:,}",
-                        weighted(r['drop_value_pp'], signed=True),
-                    ]
-                    for r in pruning
                 ],
             ),
         ]
@@ -908,8 +635,7 @@ def budget_section(
     chapters = [c for c in details['chapters'] if c['decisions']]
     if chapters:
         text += [
-            '<details>',
-            f'<summary>Moves kept by chapter at {budget_label(budget_val)}</summary>',
+            f'**Moves kept by chapter at {budget_label(budget_val)}**',
             '',
             'A move recorded in several chapters counts in each. New repertoire score is conditional on entering '
             'the chapter, with the change from the full repertoire; overall impact weights that change by chapter '
@@ -928,8 +654,6 @@ def budget_section(
                     for c in chapters
                 ],
             ),
-            '</details>',
-            '',
         ]
     return text
 
@@ -1105,29 +829,26 @@ def change_cell(row: JsonObject) -> str:
 
 
 def _free_transpositions_tables(rows: Sequence[JsonObject], refs: Chapters, top: int) -> list[str]:
-    text: list[str] = []
-    for raise_score, name in ((True, 'Transposing raises your score'), (False, 'Transposing lowers your score')):
-        shown = [r for r in rows if (r['change_pp'] > 0) == raise_score][:top]
-        if not shown:
-            continue
-        text += [
-            f'**{name}**',
-            '',
-            *table(
-                ['Line', 'Chapter source', 'Games leaving prep here', 'Transpose with', 'Change'],
+    shown = [r for r in rows if r['change_pp'] > 0][:top]
+    if not shown:
+        return []
+    return [
+        '**Transposing raises your score**',
+        '',
+        *table(
+            ['Line', 'Chapter source', 'Games leaving prep here', 'Transpose with', 'Change'],
+            [
                 [
-                    [
-                        refs.move_cell(r),
-                        refs.sources(r),
-                        reach_cell(r['reach']),
-                        transposing_cell(r, refs),
-                        change_cell(r),
-                    ]
-                    for r in shown
-                ],
-            ),
-        ]
-    return text
+                    refs.move_cell(r),
+                    refs.sources(r),
+                    reach_cell(r['reach']),
+                    transposing_cell(r, refs),
+                    change_cell(r),
+                ]
+                for r in shown
+            ],
+        ),
+    ]
 
 
 def free_transpositions_section(
@@ -1138,42 +859,25 @@ def free_transpositions_section(
     anchor: str | None = None,
     chapter: str | None = None,
 ) -> list[str]:
-    """Unprepared replies after which one of your moves reaches prepared positions; on a chapter page, the
-    replies that leave that chapter."""
-    rows = [r for r in (scope or {}).get('free_transpositions', []) if not r.get('sparse')]
+    """Unprepared replies after which one of your moves reaches prepared positions and raises your score; on a
+    chapter page, the replies that leave that chapter."""
+    rows = [
+        r for r in (scope or {}).get('free_transpositions', []) if not r.get('sparse') and r.get('change_pp', 0) > 0
+    ]
     if chapter is not None:
         rows = [r for r in rows if chapter in (r.get('chapter_attribution') or {}).get('context_ids', [])]
     if not rows:
         return []
     return [
         *section(f'{level} Free transpositions', anchor),
-        'Unprepared replies after which one of your moves reaches a position you have prepared. Change is your '
-        'score there minus the database score after the reply, which is how the reports count these games now; it '
-        'splits into the move and your preparation after it. The comparison is with average play after the reply, '
-        'not your best move there, so a negative change is a reason not to transpose and a positive one only '
-        f'says it beats average play. {about("free-transpositions")}.',
+        'Unprepared replies after which one of your moves reaches a position you have prepared and raises your '
+        'expected score over average play after the reply. Change is your score there minus the database score '
+        'after the reply, which is how the reports count these games now; it splits into the move and your '
+        'preparation after it. The comparison is with average play after the reply, not your best move there, so '
+        f'a positive change only says transposing beats average play. {about("free-transpositions")}.',
         '',
         *_free_transpositions_tables(rows, refs, top),
     ]
-
-
-def _prepared_transposes_to_cell(row: JsonObject, refs: Chapters) -> str:
-    chapters = refs.chapter_sources({'chapter_attribution': {'source_ids': row['target_chapters']}})
-    link = linked_line(row['target_line'], row['target'], refs.color)
-    loss = (row.get('engine') or {}).get('loss_pp')
-    engine = '' if loss is None else f'<br>engine loss {score_points(loss)}'
-    return f'{link}<br>to {chapters}{engine}'
-
-
-def _prepared_change_cell(row: JsonObject) -> str:
-    text = (
-        score_points(row['change_pp'], signed=True)
-        + f"<br>Move {score_points(row['move_change_pp'], signed=True)}, "
-        + f"prep {score_points(row['preparation_change_pp'], signed=True)}"
-    )
-    if row.get('local_gain_interval_pp'):
-        text += '<br>95%: ' + interval_cell(row['local_gain_interval_pp'])
-    return text
 
 
 def _comment_warning_issue(row: JsonObject, refs: Chapters) -> str:
@@ -1243,65 +947,17 @@ def transpositions_section(
     anchor: str | None = None,
     chapter: str | None = None,
 ) -> list[str]:
-    """Transposition hubs, cross-chapter flows, prepared and free transpositions, and study warnings."""
+    """Cross-chapter flows, free transpositions, and study warnings."""
     report = bundle['report']
     color = report['color']
     anchor = anchor or f'{color}-transpositions'
     sub = level + '#'
-    scoped_refs = refs.for_scope(chapter or 'overall')
     vuln_overall = (bundle.get('vulnerabilities') or {}).get('overall') or {}
     trans = vuln_overall.get('transpositions') or {}
 
     parts: list[str] = []
 
-    # 1. Transposition hubs
-    hubs = trans.get('hubs', [])
-    if chapter is not None:
-        hubs = [h for h in hubs if chapter in h.get('chapters', [])]
-    hubs = hubs[:top]
-    if hubs:
-        parts += [
-            *section(f'{sub} Transposition hubs', f'{anchor}-hubs'),
-            'Prepared positions reached by more than one move order, ranked by reach arriving outside the most common '
-            'route.',
-            '',
-            *table(
-                [
-                    'Position',
-                    'Chapter source',
-                    'Total reach',
-                    'Incoming routes',
-                    'Reused own moves',
-                    'Repertoire score',
-                ],
-                [
-                    [
-                        scoped_refs.position_cell(h),
-                        scoped_refs.sources(
-                            {'position': h['position'], 'chapter_attribution': {'source_ids': h['chapters']}}
-                        ),
-                        percentage(h['reach']) + f"<br>Extra {percentage(h['transposition_reach'])}",
-                        f"{h['incoming_routes']:,}",
-                        f"{h['reused_own_moves']:,}",
-                        bounded_score(h, 'repertoire_score')
-                        + (
-                            '<br>Delta '
-                            + bounded_delta_points(
-                                h['repertoire_score'],
-                                h.get('database_score'),
-                                score_bounds(h, 'repertoire_score'),
-                            )
-                            if h['delta_pp'] is not None
-                            or (score_bounds(h, 'repertoire_score') and h.get('database_score') is not None)
-                            else ''
-                        ),
-                    ]
-                    for h in hubs
-                ],
-            ),
-        ]
-
-    # 2. Cross-chapter transpositions
+    # 1. Cross-chapter transpositions
     transitions = [t for t in report.get('chapter_transitions', []) if (t.get('joint_probability') or 0) > 0]
     if chapter is None:
         flows = sorted(transitions, key=lambda t: (-t['joint_probability'], t['source_id'], t['destination_id']))[:top]
@@ -1372,56 +1028,10 @@ def transpositions_section(
                     ),
                 ]
 
-    # 3. Prepared transpositions
-    prep_rows = [r for r in trans.get('prepared', []) if not r.get('sparse') and r.get('change_pp') is not None]
-    if chapter is not None:
-        prep_rows = [
-            r for r in prep_rows if chapter in r.get('source_chapters', []) or chapter in r.get('target_chapters', [])
-        ]
-    best_prep = sorted(
-        (r for r in prep_rows if r['change_pp'] > 0),
-        key=lambda r: (-(r['weighted_change_pp'] or 0.0), r['id']),
-    )[:top]
-    worst_prep = sorted(
-        (r for r in prep_rows if r['change_pp'] < 0),
-        key=lambda r: ((r['weighted_change_pp'] or 0.0), r['id']),
-    )[:top]
-    if best_prep or worst_prep:
-        parts += [
-            *section(f'{sub} Prepared transpositions', f'{anchor}-prepared'),
-            'Prepared own moves on non-primary routes that transpose into existing preparation, ranked by move reach '
-            'times the change over the database score before the move. Change splits into the move itself and your '
-            f'preparation after the target position. {about("transpositions")}.',
-            '',
-        ]
-        for heading_text, subset in (
-            ('Best prepared transpositions', best_prep),
-            ('Costly prepared transpositions', worst_prep),
-        ):
-            if not subset:
-                continue
-            parts += [
-                f'**{heading_text}**',
-                '',
-                *table(
-                    ['Transposing move', 'Chapter source', 'Move reach', 'Transposes to', 'Change'],
-                    [
-                        [
-                            scoped_refs.move_cell(r),
-                            scoped_refs.sources(r),
-                            reach_cell(r['reach']) + f"<br>Weighted {weighted(r['weighted_change_pp'], signed=True)}",
-                            _prepared_transposes_to_cell(r, scoped_refs),
-                            _prepared_change_cell(r),
-                        ]
-                        for r in subset
-                    ],
-                ),
-            ]
-
-    # 4. Free transpositions
+    # 2. Free transpositions
     parts += free_transpositions_section(vuln_overall, refs, top, level=sub, anchor=f'{anchor}-free', chapter=chapter)
 
-    # 5. Study consistency warnings
+    # 3. Study consistency warnings
     cw = trans.get('comment_warnings', [])
     rl = trans.get('redundant_lines', [])
     if chapter is not None:
@@ -1448,8 +1058,8 @@ def transpositions_section(
     edge_ledger = edge_scope.get('edge') or {}
     edge_anchor = f'{refs.anchor(chapter)}-edge' if chapter is not None else f'{color}-edge'
     intro = (
-        'Where lines across your repertoire meet at the same position: transposition hubs, cross-chapter flows, '
-        'prepared transpositions, and unprepared replies that could transpose back.'
+        'Where lines across your repertoire meet at the same position: cross-chapter flows, unprepared replies '
+        'that can transpose back for a higher score, and study consistency checks.'
     )
     if edge_ledger.get('status') == Status.RESOLVED and edge_ledger.get('transpositions'):
         intro += (
@@ -1470,15 +1080,6 @@ def engine_resolved(bundle: Bundle) -> bool:
 def engine_missing(bundles: Sequence[Bundle]) -> bool:
     """Whether an engine analysis ran but found no evaluations; reports say so once per page."""
     return any(b.get('engine') is not None and not engine_resolved(b) for b in bundles)
-
-
-def engine_value(evaluation: JsonObject | None) -> str:
-    """One position's evaluation from your side: pawns, or moves to mate (#-3 means you are mated)."""
-    if not evaluation:
-        return 'no evaluation'
-    if evaluation.get('mate') is not None:
-        return f"#{evaluation['mate']}"
-    return pawns(evaluation.get('cp'))
 
 
 def engine_coverage(exits: JsonObject) -> str:
@@ -1593,35 +1194,22 @@ def engine_section(
             '',
             *table(own_headers, own_rows),
         ]
-    mistakes = sorted(
-        (
-            r
-            for r in non_sparse_rows(moves)
-            if r['kind'] == 'opponent' and (r.get('engine') or {}).get('judgement') and r.get('move_score') is not None
-        ),
-        key=lambda r: (-r['branch_reach'] * r['engine']['swing_pp'], r['id']),
-    )
-    for prepared, name, blurb in (
-        (
-            False,
-            'Unpunished opponent mistakes',
+    unpunished = [
+        r
+        for r in non_sparse_rows(moves)
+        if r['kind'] == 'opponent'
+        and not r['prepared']
+        and (r.get('engine') or {}).get('judgement')
+        and r.get('move_score') is not None
+    ]
+    unpunished.sort(key=lambda r: (-r['branch_reach'] * r['engine']['swing_pp'], r['id']))
+    replies = unpunished[:top]
+    if replies:
+        text += [
+            '**Unpunished opponent mistakes**',
+            '',
             'Opponent replies that raise your expected score by at least 5 points by the engine but have no prepared '
             'answer, ranked by move reach × that gain. Your score after is the database score.',
-        ),
-        (
-            True,
-            'Prepared opponent mistakes',
-            'Opponent replies that raise your expected score by at least 5 points by the engine and that your '
-            'preparation answers, ranked by move reach × that gain. Your score after is your repertoire score.',
-        ),
-    ):
-        replies = [r for r in mistakes if r['prepared'] == prepared][:top]
-        if not replies:
-            continue
-        text += [
-            f'**{name}**',
-            '',
-            blurb,
             '',
             *table(
                 ['Line', 'Chapter source', move_reach_label(scope), 'Engine gain', 'Your score after'],
@@ -1634,39 +1222,6 @@ def engine_section(
                         percentage(r['move_score']),
                     ]
                     for r in replies
-                ],
-            ),
-        ]
-    positions = engine.get('positions', {})
-    stops = [
-        s
-        for s in scope_by_id(bundle.get('preparation')).get(scope_id, {}).get('stops', [])
-        if s['position'] in positions and not s.get('sparse') and s.get('score') is not None and s.get('reach')
-    ]
-    stops.sort(
-        key=lambda s: (-s['reach'] * abs(s['score'] - positions[s['position']]['expected_score']), s['position'])
-    )
-    if stops:
-        text += [
-            '**Where the database and the engine disagree**',
-            '',
-            'Places where preparation ends whose database score differs most from the engine, weighted by how often '
-            'games end there. Database above engine: opponents there go wrong in practice. Engine above database: '
-            'a position better than it plays, worth learning to convert.',
-            '',
-            *table(
-                ['Line', 'Chapter source', 'Games leaving prep here', 'Database', 'Engine'],
-                [
-                    [
-                        stop_cell(s, refs),
-                        refs.sources(s),
-                        reach_cell(s['reach']),
-                        percentage(s['score']),
-                        engine_value(positions[s['position']])
-                        + '<br>'
-                        + percentage(positions[s['position']]['expected_score']),
-                    ]
-                    for s in stops[:top]
                 ],
             ),
         ]
@@ -1815,9 +1370,9 @@ def _move_notations_section(notations: JsonObject, scope: JsonObject, refs: Chap
     if len(items) > top:
         text += [
             '<details>',
-            f'<summary>All {len(items):,} missing and inaccurate move notations</summary>',
+            f'<summary>Remaining {len(items) - top:,} missing and inaccurate move notations</summary>',
             '',
-            *table(headers, [row_cells(item) for item in items]),
+            *table(headers, [row_cells(item) for item in items[top:]]),
             '</details>',
             '',
         ]
@@ -1902,14 +1457,6 @@ def _sharp_unprepared_table(replies: Sequence[JsonObject], scope: JsonObject, re
             rows,
         ),
     ]
-
-
-def stop_cell(stop: JsonObject, refs: Chapters) -> str:
-    """A place where preparation ends, labeled like the reply rows: the parent board's route plus the reply."""
-    parent, move = stop.get('parent_position'), stop.get('move')
-    if not parent or not move:
-        return refs.position_cell(stop)
-    return refs.move_cell(dict(position=parent, move_san=san(parent, move), line=stop['line'], kind='opponent'))
 
 
 # Each table of an unplayed move's lines shows the lines with the largest effects, and every line at least this
@@ -2332,7 +1879,7 @@ def rating_correlations_section(result: JsonObject | None, reason: str | None) -
         ]
 
     text += table(headers, [row(color, data['reply_associations']['all']) for color, data in result['results'].items()])
-    text += ['<details>', '<summary>Prepared replies, unprepared replies, and larger samples</summary>', '']
+    text += ['**Prepared replies, unprepared replies, and larger samples**', '']
     labels = {
         'prepared': 'Prepared replies',
         'unprepared': 'Unprepared replies',
@@ -2347,8 +1894,6 @@ def rating_correlations_section(result: JsonObject | None, reason: str | None) -
         ],
     )
     text += [
-        '</details>',
-        '',
         'These are point estimates. Shared downstream evidence and overlapping '
         'historical games can link different parents. '
         'This describes associations between move-maker cohorts, rather than '
@@ -2716,41 +2261,6 @@ def chapter_main_opening_line(bundle: Bundle, cid: str, refs: Chapters) -> str |
     return f'{label}{detail}{pos_text}'
 
 
-def chapter_openings_section(bundle: Bundle, cid: str, refs: Chapters, top: int, anchor: str) -> list[str]:
-    """Openings reached after entering one chapter; reach is a share of the games that enter it."""
-    text = section('## Openings reached', anchor)
-    data = bundle.get('openings')
-    scope = next((s for s in (data or {}).get('chapters', []) if s['id'] == cid), None)
-    if scope is None:
-        return text + ['Opening analysis pending. Run `repertoire openings` with the saved score results.', '']
-    if scope.get('status') != Status.RESOLVED:
-        return text + ['Opening reach is unavailable because the chapter entry weights are unresolved.', '']
-    rows = scope['openings']
-    text += [
-        'Reach counts the first arrival at a named opening or one of its named variations after entering this '
-        'chapter, by any move order, as a share of the games that enter it; an entry position inside an opening '
-        'counts. Openings and their variations overlap, so do not add their reach. Each name opens its evidence '
-        f'across the whole repertoire. {about("opening-names")}.',
-        '',
-    ]
-    main_opening = chapter_main_opening_line(bundle, cid, refs)
-    if main_opening:
-        text += [f"**Main opening:** {main_opening}. {about('main-opening')}.", '']
-    if not rows:
-        return text + ['No named opening is reached from this chapter.', '']
-    text += opening_table(rows[:top], refs, refs.opening_anchors, chapters=False)
-    if len(rows) > top:
-        text += [
-            '<details>',
-            f'<summary>Remaining {len(rows) - top} openings</summary>',
-            '',
-            *opening_table(rows[top:], refs, refs.opening_anchors, chapters=False),
-            '</details>',
-            '',
-        ]
-    return text
-
-
 def openings_section(bundle: Bundle, refs: Chapters) -> list[str]:
     """Opening table for the full report; per-opening evidence lives on its own page."""
     data = bundle.get('openings')
@@ -2781,46 +2291,6 @@ def openings_section(bundle: Bundle, refs: Chapters) -> list[str]:
             f'<summary>Remaining {len(rows) - 20} openings</summary>',
             '',
             *opening_table(rows[20:], refs, anchors),
-            '</details>',
-            '',
-        ]
-    chapter_scopes = {s['id']: s for s in data.get('chapters', [])}
-    if any((chapter_scopes.get(c['id']) or {}).get('main_opening') for c in bundle['report']['chapters']):
-        by_chapter: list[list[Cell]] = []
-        for c in bundle['report']['chapters']:
-            cid = c['id']
-            index = refs.entries[cid][0]
-            chapter_link = f"[{color[0].upper()}{index}. {escape(c['name'])}](#{refs.anchor(cid)})"
-            main = (chapter_scopes.get(cid) or {}).get('main_opening')
-            if main and main.get('name'):
-                identity = main.get('id') or main['name']
-                opening_cell = (
-                    f"[{escape(main['name'])}](#{anchors[identity]})" if identity in anchors else escape(main['name'])
-                )
-                meta: list[str] = []
-                if main.get('eco'):
-                    meta.append(escape(main['eco']))
-                if main.get('share') is not None and main['share'] < 1 - 1e-9:
-                    meta.append(f"{percentage(main['share'])} of arrivals")
-                if meta:
-                    opening_cell += '<br>' + ' · '.join(meta)
-                pos_cell = (
-                    refs.position_cell({'position': main['position'], 'line': main['line']})
-                    if main.get('position') and main.get('line') and main['line'] != '(PGN root)'
-                    else 'n/a'
-                )
-                reach_str = percentage(main.get('reach'))
-            else:
-                opening_cell, pos_cell, reach_str = 'unavailable', 'n/a', 'n/a'
-            by_chapter.append([chapter_link, opening_cell, pos_cell, reach_str])
-        text += [
-            '<details>',
-            '<summary>Main opening by chapter</summary>',
-            '',
-            "Each chapter's main opening at the deepest prepared position visited by more than half of the games "
-            f'entering it. {about("main-opening")}.',
-            '',
-            *table(['Chapter', 'Main opening', 'Majority-flow position', 'Share of chapter games'], by_chapter),
             '</details>',
             '',
         ]

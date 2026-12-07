@@ -138,20 +138,6 @@ def enrich(report: JsonObject, graph: Graph) -> JsonObject:
                     )
                 else:
                     row['chapter_attribution'] = attribution.position_or_move(row['position'])
-            for row in scope['reuse']['decisions']:
-                row['chapter_attribution'] = attribution.position_or_move(row['position'], row['move'])
-            for row in scope['predictability']['positions']:
-                row['chapter_attribution'] = attribution.position_or_move(row['position'])
-                for reply in row['replies']:
-                    reply['chapter_attribution'] = attribution.position_or_move(row['position'], reply['move'])
-            examples = {}
-            for row in scope['stopping_outcomes']:
-                row['chapter_attribution'] = attribution.position_or_move(row['parent_position'], row.get('move'))
-                examples[row['position'], row['line']] = row['chapter_attribution']
-            for profile in scope['position_profiles'].values():
-                for distribution in profile['distributions'].values():
-                    for row in distribution:
-                        row['example_chapter_attribution'] = examples[row['example_position'], row['example_line']]
     else:
         # Rankings reuse the row objects of all_signed_rows; visit each container object once.
         seen: set[int] = set()

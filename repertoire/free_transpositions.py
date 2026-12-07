@@ -106,6 +106,8 @@ def free_transpositions(
             if pooled is None:
                 continue
             change = prepared - database
+            if change <= 0:
+                continue
             variance = posterior.value_variance({target: 1.0}) + row_variance
             rows.append(
                 dict(

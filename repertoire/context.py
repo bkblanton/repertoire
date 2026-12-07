@@ -29,10 +29,6 @@ def compact_companion(family: str, value: JsonObject) -> JsonObject:
         from .vulnerabilities import compact
 
         return compact(value)
-    if family == 'character':
-        from .character import compact
-
-        return compact(value)
     if family == 'ratings':
         from .ratings import compact
 

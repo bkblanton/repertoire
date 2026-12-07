@@ -1,4 +1,4 @@
-"""Transposition analyses: prepared transpositions, transposition hubs and study consistency checks."""
+"""Transposition study consistency checks."""
 
 import re
 from collections import defaultdict
@@ -8,13 +8,10 @@ from pathlib import Path
 
 import chess
 import chess.pgn
-import numpy as np
 
-from .board_cache import canonical, fen_number, move_text, position_of, route_line, san, turn
-from .evaluate import KNOWN, UNKNOWN, by_position
-from .explorer import counts
+from .board_cache import canonical, fen_number, position_of, route_line, turn
+from .evaluate import by_position
 from .graph import Graph, chapter_ids, read_games
-from .model import Evidence, Model, Sampled, position_counts, score
 from .schema import JsonObject, Position
 
 TRANSPOS_RE = re.compile(r'\btrans?pos\w*', re.IGNORECASE)
@@ -36,18 +33,6 @@ def _ordered_chapters(cids: Iterable[str], order: Mapping[str, int]) -> list[str
     return sorted(set(cids), key=lambda c: (order.get(c, len(order)), c))
 
 
-def _move_route(
-    parent_pos: Position,
-    move: str,
-    best_parent_node: Position,
-    lines: Mapping[Position, tuple[str, int]],
-    graph: Graph,
-) -> str:
-    default_num = fen_number(graph.nodes[parent_pos].fen) if parent_pos in graph.nodes else 1
-    prefix, number = lines.get(best_parent_node, ('', default_num))
-    return (prefix + ' ' + move_text(parent_pos, number, move)).strip()
-
-
 def _has_active_transposition_comment(comment: str) -> bool:
     matches = list(TRANSPOS_RE.finditer(comment))
     if not matches:
@@ -58,235 +43,6 @@ def _has_active_transposition_comment(comment: str) -> bool:
 
 def _strip_tags(comment: str | None) -> str:
     return ' '.join(ANNOTATION_TAG_RE.sub('', comment or '').split())
-
-
-@dataclass
-class _IncomingEdge:
-    total_reach: float
-    best_reach: float
-    best_parent_node: Position
-    best_target_node: Position = ''
-
-
-def prepared_transpositions(
-    graph: Graph,
-    model: Model,
-    sampled: Sampled,
-    values: Mapping[Position, np.ndarray],
-    reach: Mapping[Position, float],
-    evidence: Evidence,
-    arrivals: dict[Position, list[int]],
-    color: bool,
-    lines: Mapping[Position, tuple[str, int]],
-    sparse_threshold: int,
-) -> list[JsonObject]:
-    """Non-primary prepared own moves into multi-arrival positions, scored against the position before the move."""
-    order = _chapter_sorter(graph)
-    pos_reach = by_position(reach)
-    incoming: defaultdict[Position, dict[tuple[Position, str], _IncomingEdge]] = defaultdict(dict)
-    rep_targets: dict[Position, tuple[float, Position]] = {}
-
-    for k, r in reach.items():
-        node = model[k]
-        if r <= 0 or node.mode != 'own':
-            continue
-        parent_pos = position_of(k)
-        for b, (p, _) in zip(node.branches, sampled[k]):
-            if p <= 0 or b.target is None or not b.move:
-                continue
-            edge_r = r * p
-            target_pos = position_of(b.target)
-            key_pair = (parent_pos, b.move)
-            rec = incoming[target_pos].get(key_pair)
-            if rec is None:
-                incoming[target_pos][key_pair] = _IncomingEdge(edge_r, edge_r, k, b.target)
-            else:
-                rec.total_reach += edge_r
-                if edge_r > rec.best_reach:
-                    rec.best_reach, rec.best_parent_node, rec.best_target_node = edge_r, k, b.target
-            target_r = reach.get(b.target, 0.0)
-            prev = rep_targets.get(target_pos)
-            if prev is None or (target_r, b.target) > prev:
-                rep_targets[target_pos] = (target_r, b.target)
-
-    rows: list[JsonObject] = []
-    for target_pos, edges in incoming.items():
-        if len(edges) < 2:
-            continue
-        ranked = sorted(
-            edges.items(),
-            key=lambda item: (
-                -item[1].total_reach,
-                len(lines.get(item[1].best_parent_node, ('', 0))[0]),
-                item[0][0],
-                item[0][1],
-            ),
-        )
-        (primary_parent, primary_move), _ = ranked[0]
-        primary_chapters = _ordered_chapters(graph.nodes[primary_parent].provenance.get(primary_move, ()), order)
-        rep_target = rep_targets[target_pos][1]
-        target_line = lines.get(rep_target, ('', 0))[0]
-        target_chapters = _ordered_chapters(graph.nodes[target_pos].chapters, order)
-        target_sample = counts(evidence[target_pos]) if target_pos in evidence else None
-        target_n = sum(target_sample) if target_sample else 0
-        target_db = score(target_sample, color) if target_sample else None
-        total_target_reach = pos_reach.get(target_pos, sum(rec.total_reach for rec in edges.values()))
-
-        for (parent_pos, move_uci), rec in ranked[1:]:
-            edge_reach = rec.total_reach
-            best_k = rec.best_parent_node
-            best_target = rec.best_target_node
-            parent_sample = position_counts(arrivals, evidence, parent_pos)
-            parent_n = sum(parent_sample) if parent_sample else 0
-            parent_db = score(parent_sample, color) if parent_sample else None
-            rep_score = float(values[best_target][KNOWN]) if values[best_target][UNKNOWN] == 0 else None
-            endpoint_sparse = (
-                model[best_target].mode == 'stop'
-                and model[best_target].branches[0].fixed_score is None
-                and model[best_target].sample < sparse_threshold
-            )
-            sparse = target_n < sparse_threshold or parent_n < sparse_threshold or endpoint_sparse
-            change_pp = None if rep_score is None or parent_db is None else 100 * (rep_score - parent_db)
-            move_change_pp = None if target_db is None or parent_db is None else 100 * (target_db - parent_db)
-            prep_change_pp = None if rep_score is None or target_db is None else 100 * (rep_score - target_db)
-            weighted_change_pp = None if change_pp is None else edge_reach * change_pp
-            source_chapters = _ordered_chapters(graph.nodes[parent_pos].provenance.get(move_uci, ()), order)
-            rows.append(
-                dict(
-                    id=f'{best_k}|{move_uci}',
-                    kind='own',
-                    position=parent_pos,
-                    move=move_uci,
-                    move_san=san(parent_pos, move_uci),
-                    line=_move_route(parent_pos, move_uci, best_k, lines, graph),
-                    target=target_pos,
-                    target_line=target_line,
-                    source_chapters=source_chapters,
-                    target_chapters=target_chapters,
-                    primary_chapters=primary_chapters,
-                    cross_chapter=not bool(set(source_chapters) & set(primary_chapters)),
-                    reach=edge_reach,
-                    target_reach=total_target_reach,
-                    sample_count=target_n,
-                    parent_sample_count=parent_n,
-                    sparse=sparse,
-                    parent_database_score=parent_db,
-                    target_database_score=target_db,
-                    repertoire_score=rep_score,
-                    change_pp=change_pp,
-                    move_change_pp=move_change_pp,
-                    preparation_change_pp=prep_change_pp,
-                    weighted_change_pp=weighted_change_pp,
-                )
-            )
-    return sorted(rows, key=lambda r: (r['weighted_change_pp'] is None, -abs(r['weighted_change_pp'] or 0.0), r['id']))
-
-
-def transposition_hubs(
-    graph: Graph,
-    model: Model,
-    order: list[Position],
-    sampled: Sampled,
-    values: Mapping[Position, np.ndarray],
-    reach: Mapping[Position, float],
-    evidence: Evidence,
-    arrivals: dict[Position, list[int]],
-    color: bool,
-    lines: Mapping[Position, tuple[str, int]],
-) -> list[JsonObject]:
-    """Prepared positions reached by multiple distinct move orders, ranked by transposition reach added."""
-    chapter_order = _chapter_sorter(graph)
-    own_descendants: dict[Position, frozenset[Position]] = {}
-    for k in order:
-        node = model[k]
-        desc: set[Position] = set()
-        if node.mode == 'own' and node.branches:
-            desc.add(position_of(k))
-        for b, (p, _) in zip(node.branches, sampled[k]):
-            if p > 0 and b.target is not None:
-                desc.update(own_descendants[b.target])
-        own_descendants[k] = frozenset(desc)
-
-    incoming: defaultdict[Position, dict[tuple[Position, str], _IncomingEdge]] = defaultdict(dict)
-    nodes_by_pos: defaultdict[Position, list[Position]] = defaultdict(list)
-    for k, r in reach.items():
-        if r <= 0:
-            continue
-        nodes_by_pos[position_of(k)].append(k)
-        node = model[k]
-        parent_pos = position_of(k)
-        for b, (p, _) in zip(node.branches, sampled[k]):
-            if p <= 0 or b.target is None or not b.move:
-                continue
-            edge_r = r * p
-            target_pos = position_of(b.target)
-            key_pair = (parent_pos, b.move)
-            rec = incoming[target_pos].get(key_pair)
-            if rec is None:
-                incoming[target_pos][key_pair] = _IncomingEdge(edge_r, edge_r, k)
-            else:
-                rec.total_reach += edge_r
-                if edge_r > rec.best_reach:
-                    rec.best_reach, rec.best_parent_node = edge_r, k
-
-    pos_reach = by_position(reach)
-    rows: list[JsonObject] = []
-    for tp, edges in incoming.items():
-        if len(edges) < 2:
-            continue
-        target_nodes = nodes_by_pos.get(tp, [])
-        if not any(model[n].mode in ('own', 'opponent') for n in target_nodes):
-            continue
-        rep_k = max(target_nodes, key=lambda n: (reach[n], n))
-        ranked = sorted(
-            edges.items(),
-            key=lambda item: (-item[1].total_reach, item[0][0], item[0][1]),
-        )
-        edge_sum = sum(rec.total_reach for rec in edges.values())
-        total_reach = pos_reach.get(tp, edge_sum)
-        primary_reach = ranked[0][1].total_reach
-        extra_reach = max(0.0, total_reach - primary_reach)
-        reused = set().union(*(own_descendants[n] for n in target_nodes))
-        known, unknown = float(values[rep_k][KNOWN]), float(values[rep_k][UNKNOWN])
-        rep_score = known if unknown == 0 else None
-        rep_score_bounds = [known, known + unknown] if unknown > 0 else None
-        if model[rep_k].mode == 'opponent' and tp in evidence:
-            db_counts: list[int] | None = counts(evidence[tp])
-        else:
-            db_counts = position_counts(arrivals, evidence, tp)
-        db_score = score(db_counts, color) if db_counts else None
-        delta_pp = None if rep_score is None or db_score is None else 100 * (rep_score - db_score)
-        arrival_rows = [
-            dict(
-                parent_position=parent_pos,
-                move=move_uci,
-                move_san=san(parent_pos, move_uci),
-                line=_move_route(parent_pos, move_uci, rec.best_parent_node, lines, graph),
-                reach=rec.total_reach,
-                chapters=_ordered_chapters(graph.nodes[parent_pos].provenance.get(move_uci, ()), chapter_order),
-            )
-            for (parent_pos, move_uci), rec in ranked
-        ]
-        rows.append(
-            dict(
-                position=tp,
-                line=lines.get(rep_k, ('', 0))[0],
-                turn=model[rep_k].mode,
-                chapters=_ordered_chapters(graph.nodes[tp].chapters, chapter_order),
-                reach=total_reach,
-                primary_reach=primary_reach,
-                transposition_reach=extra_reach,
-                transposition_share=extra_reach / total_reach if total_reach else 0.0,
-                incoming_routes=len(edges),
-                reused_own_moves=len(reused),
-                repertoire_score=rep_score,
-                repertoire_score_bounds=rep_score_bounds,
-                database_score=db_score,
-                delta_pp=delta_pp,
-                arrivals=arrival_rows,
-            )
-        )
-    return sorted(rows, key=lambda r: (-r['transposition_reach'], -r['reused_own_moves'], r['position']))
 
 
 @dataclass
@@ -543,27 +299,14 @@ def study_transposition_checks(
 def analyze_transpositions(
     source_path: str | Path,
     exclusions: Collection[str],
-    graph: Graph,
-    model: Model,
-    order: list[Position],
-    sampled: Sampled,
-    values: Mapping[Position, np.ndarray],
-    reach: Mapping[Position, float],
-    evidence: Evidence,
-    arrivals: dict[Position, list[int]],
     color: bool,
+    graph: Graph,
+    reach: Mapping[Position, float],
     lines: Mapping[Position, tuple[str, int]],
-    sparse_threshold: int,
 ) -> JsonObject:
-    """Compute prepared transpositions, transposition hubs and study transposition issues."""
-    prepared = prepared_transpositions(
-        graph, model, sampled, values, reach, evidence, arrivals, color, lines, sparse_threshold
-    )
-    hubs = transposition_hubs(graph, model, order, sampled, values, reach, evidence, arrivals, color, lines)
+    """Compute study transposition consistency warnings."""
     comment_warnings, redundant_lines = study_transposition_checks(source_path, exclusions, color, graph, reach, lines)
     return dict(
-        prepared=prepared,
-        hubs=hubs,
         comment_warnings=comment_warnings,
         redundant_lines=redundant_lines,
     )

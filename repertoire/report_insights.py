@@ -1,9 +1,9 @@
-"""Cache-only gap priorities, branch-score spread, and move-comparison intervals."""
+"""Cache-only branch-score spread and move-comparison intervals."""
 
 import json
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypedDict
@@ -21,9 +21,8 @@ from .openings import name_flow
 from .preparation import Evaluator, chess_facts
 from .schema import JsonObject, Position
 from .session import current_session
-from .spread import assert_outcomes, recursive_spread, stopping_counts, stopping_spread, variance_bounds
+from .spread import assert_outcomes, recursive_spread, stopping_counts, stopping_spread
 from .spread import mixture as spread_mixture
-from .status import Status
 from .uncertainty import METHOD as UNCERTAINTY_METHOD
 from .uncertainty import Posterior, comparison_interval, dirichlet_variance, row_moments
 
@@ -32,123 +31,6 @@ class OwnComparison(TypedDict):
     drop: tuple[float, list[float]]
     database_gain: list[float] | None
     continuation_gain: list[float] | None
-
-
-def gap_priorities(metrics: JsonObject | None) -> JsonObject:
-    combined: defaultdict[Position, float] = defaultdict(float)
-    for row in (metrics or {}).get('gaps', []):
-        combined[row['position']] += row['reach']
-    gaps: list[JsonObject] = [dict(position=k, reach=p) for k, p in combined.items()]
-    repeat = sum(r['reach'] ** 2 for r in gaps)
-    cumulative = 0.0
-    result: list[JsonObject] = []
-    # Reaches equal up to rounding noise rank by position, so the running share does not depend on summation order.
-    for row in sorted(gaps, key=lambda r: (-round(r['reach'], 15), r['position'])):
-        share = row['reach'] ** 2 / repeat if repeat else 0.0
-        cumulative += share
-        result.append(
-            dict(
-                position=row['position'],
-                reach=row['reach'],
-                repeat_probability_contribution=row['reach'] ** 2,
-                repeat_probability_share=share,
-                cumulative_repeat_probability_share=min(1.0, cumulative),
-            )
-        )
-    return dict(
-        priorities=result,
-        known_repeat_probability=repeat,
-        share_basis='known first gaps' if (metrics or {}).get('unresolved_mass', 0) else 'all first gaps',
-    )
-
-
-def branch_score_spread(stops: Iterable[JsonObject], expected: float | None = None) -> JsonObject:
-    """Retain incoming evidence cohorts, and separate within-board variation."""
-    stops = [r for r in stops if r['reach'] > 0]
-    mass = sum(r['reach'] for r in stops)
-    known = sum(r['reach'] for r in stops if r['score'] is not None)
-    if not stops or not math.isclose(mass, 1.0, abs_tol=1e-10):
-        return dict(
-            status=Status.UNRESOLVED_STOPPING_EVIDENCE,
-            standard_deviation=None,
-            between_position_deviation=None,
-            within_position_deviation=None,
-            resolved_mass=known,
-            mean_score=None,
-        )
-    groups: defaultdict[tuple[Any, ...], list[JsonObject]] = defaultdict(list)
-    for row in stops:
-        # Residual buckets have no exact next board, and stay separate.
-        identity = (
-            (row['position'],)
-            if row['type'] in ('theory_leaf', 'deviation', 'terminal')
-            else (row['position'], row['type'], row.get('parent_position'), row.get('move'))
-        )
-        groups[identity].append(row)
-    if known < 1 - 1e-10:
-        within_lo = within_hi = 0.0
-        for rows in groups.values():
-            resolved = [r for r in rows if r['score'] is not None]
-            unresolved_rows = [r for r in rows if r['score'] is None]
-            w_res = sum(r['reach'] for r in resolved)
-            w_unres = sum(r['reach'] for r in unresolved_rows)
-            w_tot = w_res + w_unres
-            if not w_tot:
-                continue
-            if not unresolved_rows:
-                local = sum(r['reach'] * r['score'] for r in resolved) / w_res
-                v = sum(r['reach'] * (r['score'] - local) ** 2 for r in resolved)
-                within_lo += v
-                within_hi += v
-            elif not resolved:
-                if len(unresolved_rows) > 1:
-                    within_hi += 0.25 * w_unres
-            else:
-                first_g = sum(r['reach'] * r['score'] for r in resolved)
-                second_g = sum(r['reach'] * r['score'] ** 2 for r in resolved)
-                lo_g, hi_g = variance_bounds([w_res / w_tot, first_g / w_tot, second_g / w_tot])
-                within_lo += w_tot * lo_g
-                within_hi += w_tot * hi_g
-        first_all = sum(r['reach'] * r['score'] for r in stops if r['score'] is not None)
-        second_all = sum(r['reach'] * r['score'] ** 2 for r in stops if r['score'] is not None)
-        total_lo, total_hi = variance_bounds([known, first_all, second_all])
-        between_lo = 0.0 if total_lo - within_hi < 1e-15 else total_lo - within_hi
-        between_hi = 0.0 if total_hi - within_lo < 1e-15 else total_hi - within_lo
-        return dict(
-            status=Status.UNRESOLVED_STOPPING_EVIDENCE,
-            standard_deviation=None,
-            standard_deviation_bounds=[math.sqrt(total_lo), math.sqrt(total_hi)],
-            between_position_deviation=None,
-            between_position_deviation_bounds=[math.sqrt(between_lo), math.sqrt(between_hi)],
-            within_position_deviation=None,
-            within_position_deviation_bounds=[math.sqrt(max(0.0, within_lo)), math.sqrt(max(0.0, within_hi))],
-            resolved_mass=known,
-            mean_score=None,
-        )
-    mean = sum(r['reach'] * r['score'] for r in stops)
-    if expected is not None and not math.isclose(mean, expected, abs_tol=1e-10):
-        raise AssertionError('Branch-score mean does not reproduce repertoire score')
-    between = within = 0.0
-    for rows in groups.values():
-        weight = sum(r['reach'] for r in rows)
-        if not weight:
-            continue
-        local = sum(r['reach'] * r['score'] for r in rows) / weight
-        between += weight * (local - mean) ** 2
-        within += sum(r['reach'] * (r['score'] - local) ** 2 for r in rows)
-    total = sum(r['reach'] * (r['score'] - mean) ** 2 for r in stops)
-    if not math.isclose(total, between + within, abs_tol=1e-12):
-        raise AssertionError('Transposed-cohort variance decomposition failed')
-    return dict(
-        status=Status.RESOLVED,
-        mean_score=mean,
-        resolved_mass=known,
-        standard_deviation=math.sqrt(max(0.0, total)),
-        between_position_deviation=math.sqrt(max(0.0, between)),
-        within_position_deviation=math.sqrt(max(0.0, within)),
-        stopping_positions=len(groups),
-        variance=total,
-    )
 
 
 def move_decomposition(row: JsonObject) -> JsonObject:
@@ -333,18 +215,6 @@ def origin_spread(
     return stopping_counts(origin['counts_white_draw_black'], color, origin['fixed_outcome'])
 
 
-def opening_spread(
-    row: JsonObject, origins: Iterable[JsonObject], position_values: Mapping[Position, JsonObject], color: bool
-) -> JsonObject:
-    """Score spread across an opening's first entries; chapter origins always carry their node."""
-    result = spread_mixture(
-        [(o['conditional_weight'], origin_spread(o, o['node'], position_values, color)) for o in origins],
-        row['repertoire_score'],
-    )
-    assert_outcomes(result, row['outcomes'])
-    return result
-
-
 def add_recursive_spreads(
     value: JsonObject,
     saved: JsonObject,
@@ -363,7 +233,6 @@ def add_recursive_spreads(
     comparisons = supporting['vulnerabilities']
     moves = {'overall': comparisons['overall'], **{s['id']: s for s in comparisons['chapters']}}
     insights = {s['id']: s for s in value['scopes']}
-    openings_by_chapter = {s['id']: s['openings'] for s in supporting['openings'].get('chapters', [])}
     profiles: defaultdict[str, list[str]] = defaultdict(list)
     profiles['{}'].append('overall')
     for chapter in saved['chapters']:
@@ -390,14 +259,9 @@ def add_recursive_spreads(
                 [(p, position_values[k]) for k, p in evaluator.entry_nodes(scope_starts).items()],
                 characters[sid].get('outcomes', {}).get('resolved_score'),
             )
-            previous = scope['branch_score_spread']
-            if previous.get('variance') is not None and (
-                result['variance'] is None or not math.isclose(previous['variance'], result['variance'], abs_tol=1e-10)
-            ):
-                raise AssertionError('Recursive spread differs from the stopping-event ledger')
             if characters[sid].get('outcomes'):
                 assert_outcomes(result, characters[sid]['outcomes'])
-            previous.update(result, recursive=True)
+            scope['branch_score_spread'] = dict(result, recursive=True)
             positions: dict[Position, JsonObject] = {}
             # A position's occurrences inside a repetition loop, mixed by reach as the character rows are.
             reach = evaluator.reaches(scope_starts) if evaluator.loops else {}
@@ -422,11 +286,6 @@ def add_recursive_spreads(
             scope['position_spreads'] = positions
             if sid == 'overall':
                 overall_position_spreads = positions
-            chapter_rows = openings_by_chapter.get(sid, [])
-            if chapter_rows:
-                scope['opening_spreads'] = {
-                    row['id']: opening_spread(row, row['origins'], position_values, color) for row in chapter_rows
-                }
             # Only store explicit move_spread / reference_spread when the bundle cannot derive them from
             # `position_spreads` + stopping counts (e.g. repetition-loop history nodes or 0-reach targets).
             for row in moves[sid].get('all_signed_rows', []):
@@ -498,8 +357,6 @@ def add_recursive_spreads(
 def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
     analysis = AnalysisContext(path, ('preparation', 'character', 'vulnerabilities', 'openings'))
     saved, manifest, supporting = analysis.saved, analysis.manifest, analysis.companions
-    char = {s['id']: s for s in supporting['character']['scopes']}
-    prep = {s['id']: s for s in supporting['preparation']['scopes']}
     moves = supporting['vulnerabilities']
     scopes: list[JsonObject] = [
         dict(id='overall', score=saved['overall'], moves=moves['overall'], overrides={}),
@@ -513,17 +370,9 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
             for c in saved['chapters']
         ],
     ]
-    results: dict[str, JsonObject] = {}
-    for scope in scopes:
-        sid = scope['id']
-        results[sid] = dict(
-            id=sid,
-            gaps=gap_priorities(char[sid].get('gap_coverage')),
-            branch_score_spread=branch_score_spread(
-                prep[sid].get('stops', []), scope['score'].get('raw_empirical_score')
-            ),
-            moves={},
-        )
+    results: dict[str, JsonObject] = {
+        scope['id']: dict(id=scope['id'], branch_score_spread={}, moves={}) for scope in scopes
+    }
     graph, color = analysis.graph, analysis.color
     default_transitions = resolve(graph, color, analysis.policy)
     compared = moves['manifest']['evidence']
@@ -590,7 +439,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
                 results[sid]['entry_opening_sources'] = entry_sources
             for row in scope['moves'].get('all_signed_rows', []):
                 rid = row['id']
-                if inherits and row['kind'] == 'opponent' and rid in overall_moves:
+                if inherits and rid in overall_moves:
                     continue
                 k, move = row_node(row), row['move']
                 j = branches[k][move]

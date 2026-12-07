@@ -345,14 +345,22 @@ def comparison_mixture(parts: Iterable[tuple[float, JsonObject]]) -> JsonObject:
 def add_reply_differences(result: JsonObject, evidence: Evidence) -> JsonObject:
     """Enrich individual replies using cached parents without changing ratings."""
     parents: dict[Position, Rating] = {}
+    direct_cache: dict[tuple[Position, str], JsonObject] = {}
+    move_cache: dict[str, JsonObject] = {}
     color = result['color'] == 'white'
 
     def direct(parent: Position | None, move: str) -> JsonObject:
         if parent is None:
             return comparison_fields(unavailable(), unavailable())
+        key = (parent, move)
+        cached = direct_cache.get(key)
+        if cached is not None:
+            return cached
         if parent not in parents:
             parents[parent] = response_rating(evidence.get(parent))
-        return comparison_fields(reply_rating(evidence.get(parent), move), parents[parent])
+        fields = comparison_fields(reply_rating(evidence.get(parent), move), parents[parent])
+        direct_cache[key] = fields
+        return fields
 
     def arrivals(origins: Iterable[JsonObject]) -> JsonObject:
         return comparison_mixture(
@@ -373,9 +381,14 @@ def add_reply_differences(result: JsonObject, evidence: Evidence) -> JsonObject:
                 # Copy so shared stopping/chapter means are not modified.
                 fields['local'] = dict(fields['local'], **arrivals(fields['local'].get('origins', [])))
         for identity, r in list(scope.get('moves', {}).items()):
+            cached = move_cache.get(identity)
+            if cached is not None:
+                scope['moves'][identity] = cached
+                continue
             position, move = identity.rsplit('|', 1)
-            if turn(position) != color:
-                scope['moves'][identity] = dict(r, **direct(position, move))
+            enriched = dict(r, **direct(position, move)) if turn(position) != color else r
+            move_cache[identity] = enriched
+            scope['moves'][identity] = enriched
         for identity, r in list(scope.get('stops', {}).items()):
             parent, move, kind = identity.rsplit('|', 2)
             if move:
@@ -392,7 +405,7 @@ def add_reply_differences(result: JsonObject, evidence: Evidence) -> JsonObject:
 
 
 def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
-    analysis = AnalysisContext(path, ('preparation', 'character', 'vulnerabilities'))
+    analysis = AnalysisContext(path, ('preparation',))
     graph, color, saved, manifest = analysis.graph, analysis.color, analysis.saved, analysis.manifest
     supporting = analysis.companions
     evidence = analysis.read_evidence(cache)
@@ -405,6 +418,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
 
     evaluators = Evaluators(graph, color, evidence, facts, policy, manifest['sparse_threshold'], roots)
     replies = ReplyRatings(evidence)
+    move_contexts: dict[str, Rating] = {}
 
     for sid, prep in prep_scopes.items():
         cid = None if sid == 'overall' else sid
@@ -447,9 +461,21 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
                 continue
             k = position_of(node)
             for row in evidence.get(k, {}).get('moves', []):
-                scope['moves'][k + '|' + row['uci']] = move_context(evidence, color, k, row['uci'])
+                move = row['uci']
+                mkey = k + '|' + move
+                ctx = move_contexts.get(mkey)
+                if ctx is None:
+                    ctx = move_context(evidence, color, k, move)
+                    move_contexts[mkey] = ctx
+                scope['moves'][mkey] = ctx
             for move, _, _ in evaluator.edges[node]:
-                scope['moves'].setdefault(k + '|' + move, move_context(evidence, color, k, move))
+                mkey = k + '|' + move
+                if mkey not in scope['moves']:
+                    ctx = move_contexts.get(mkey)
+                    if ctx is None:
+                        ctx = move_context(evidence, color, k, move)
+                        move_contexts[mkey] = ctx
+                    scope['moves'][mkey] = ctx
         # Independent forward enumeration verifies that deeper paths get no extra weight.
         enumerated = mixture(
             [
@@ -466,17 +492,6 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
                     f'Forward and backward stopping rating moments differ: {sid} {field}: '
                     f'{enumerated[field]} vs {moment[field]}'
                 )
-        # Chapter pawn groups may summarize stopping cohorts; overall groups may not.
-        if cid:
-            from .character import board_fingerprint
-
-            groups = defaultdict(list)
-            for row in prep['stops']:
-                value = board_fingerprint(row['position'], color)[0]['pawn_structure']
-                groups[value].append((row['reach'], scope['stops'][stop_key(row)]))
-            scope['pawn_groups'] = {
-                k: mixture(parts, 'chapter pawn-structure stopping evidence') for k, parts in groups.items()
-            }
         output.append(scope)
 
     analysis.require_source('rating analysis')
@@ -555,7 +570,11 @@ def compact(report: JsonObject) -> JsonObject:
         if scope.get('status') != Status.AVAILABLE:
             compact_scopes.append(scope)
             continue
-        ch_moves = {k: v for k, v in scope.get('moves', {}).items() if overall_moves.get(k) != v}
+        ch_moves = {
+            k: v
+            for k, v in scope.get('moves', {}).items()
+            if overall_moves.get(k) is not v and overall_moves.get(k) != v
+        }
         ch_positions = {
             k: _compact_position_entry(v)
             for k, v in scope.get('positions', {}).items()
@@ -629,19 +648,6 @@ def attach(bundle: 'Bundle') -> None:
             if family == 'character':
                 for row in item.get('positions', []):
                     position(row, scope)
-                for row in item.get('reuse', {}).get('decisions', []):
-                    position(row, scope)
-                for row in item.get('predictability', {}).get('positions', []):
-                    position(row, scope)
-                    for reply in row.get('replies', []):
-                        reply['opponent_rating'] = move_rating(scope, row['position'] + '|' + reply['move'])
-                for profile in item.get('position_profiles', {}).values():
-                    for rows in profile.get('distributions', {}).values():
-                        for row in rows:
-                            position(row, scope, 'example_position')
-                    if sid != 'overall':
-                        for row in profile.get('distributions', {}).get('pawn_structure', []):
-                            row['group_opponent_rating'] = scope.get('pawn_groups', {}).get(row['value'])
             elif family == 'preparation':
                 for row in item.get('stops', []):
                     stops(row, scope)

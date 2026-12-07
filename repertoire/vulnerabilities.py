@@ -241,7 +241,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
         context['lines'] = representative_lines(graph, context['model'], context['order'], context['sampled'], roots)
     local = contexts['{}']['local']
     reach = reaches(model, order, sampled, roots)
-    lines = representative_lines(graph, model, order, sampled, roots)
+    lines = contexts['{}']['lines']
     overall_scope = rank_scope(local, reach, lines)
     overall_scope['edge'] = edge.summarize(
         edge.ledger(model, sampled, values, reach, roots, evidence, arrivals, color, lines),
@@ -339,21 +339,12 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
     overall_scope['transpositions'] = transpositions.analyze_transpositions(
         analysis.source,
         analysis.manifest['configuration'].get('exclude', ()),
-        graph,
-        model,
-        order,
-        sampled,
-        values,
-        reach,
-        evidence,
-        arrivals,
         color,
+        graph,
+        reach,
         lines,
-        manifest['sparse_threshold'],
     )
-    overall_scope['effort'] = effort.effort(
-        model, order, sampled, roots, overall_scope['all_signed_rows'], overall_scope['edge']
-    )
+    overall_scope['effort'] = effort.effort(overall_scope['all_signed_rows'], overall_scope['edge'])
     # The signed deviations from each opponent mean must cancel, including residual stops.
     max_balance_error = 0.0
     for context in contexts.values():

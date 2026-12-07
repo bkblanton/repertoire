@@ -1,41 +1,27 @@
-"""Cache-only preparation reuse, reply predictability and boundary board profiles."""
+"""Cache-only preparation reuse, reply predictability, position reach, outcomes, and gap coverage."""
 
 import math
 from argparse import ArgumentParser, Namespace
-from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
-import chess
 import numpy as np
 
 from .attribution import enrich
-from .board_cache import STARTING_POSITION, children, fen_number, position_of, route_line, san, turn
+from .board_cache import STARTING_POSITION, children, fen_number, position_of, route_line, turn
 from .context import DEFAULT_CACHE, AnalysisContext, selected_policy, stage_main
 from .evaluate import Route, Weights, better_route, by_position
 from .explorer import counts
 from .gaps import distribution as gap_distribution
 from .model import score
-from .preparation import Evaluator, Evaluators, chess_facts, position_lines, stopping_rows
+from .preparation import Evaluator, Evaluators, chess_facts, position_lines
 from .schema import JsonObject, Position
 from .sharpness import recursive_wdl, scope_outcomes, stopping_wdl
 from .sharpness import summarize as summarize_outcomes
 from .status import Status
 
 DEFAULT_GAMES = (10, 50, 100, 500)
-FEATURE_LABELS = {
-    f'{side}_{feature}': f'{owner}: {label}'
-    for side, owner in [('own', 'Our side'), ('opponent', 'Opponent')]
-    for feature, label in [
-        ('isolated', 'at least one isolated pawn'),
-        ('doubled', 'at least one doubled pawn file'),
-        ('passed', 'at least one passed pawn'),
-        ('isolated_d_pawn', 'isolated d-pawn'),
-        ('bishop_pair', 'bishop pair'),
-    ]
-}
 
 
 def entropy(probabilities: Iterable[float]) -> float:
@@ -56,33 +42,31 @@ def exposure(probability: float, games: int) -> float:
 def reuse_metrics(decisions: Sequence[JsonObject], games: Sequence[int] = DEFAULT_GAMES) -> JsonObject:
     if len({(r['position'], r['move']) for r in decisions}) != len(decisions):
         raise ValueError('Duplicate canonical decisions would inflate reuse')
-    encounters = sum(r['reach'] for r in decisions)
+    reaches = [r['reach'] for r in decisions]
+    encounters = sum(reaches)
+    count = len(reaches)
     curve: list[JsonObject] = []
     for n in games:
-        distinct = sum(exposure(r['reach'], n) for r in decisions)
+        distinct = sum(exposure(p, n) for p in reaches)
         total = n * encounters
         curve.append(
             dict(
                 games=n,
                 expected_encounters=total,
                 expected_distinct_decisions=distinct,
-                expected_unseen_decisions=len(decisions) - distinct,
+                expected_unseen_decisions=count - distinct,
                 expected_repeat_encounters=total - distinct,
-                fraction_of_reachable_decisions_seen=distinct / len(decisions) if decisions else None,
+                fraction_of_reachable_decisions_seen=distinct / count if count else None,
             )
         )
     return dict(
-        reachable_distinct_decisions=len(decisions),
+        reachable_distinct_decisions=count,
         expected_encounters_per_game=encounters,
         curve=curve,
-        decisions=sorted(decisions, key=lambda r: (-r['reach'], r['position'], r['move'])),
     )
 
 
-def predictability_metrics(
-    evaluator: Evaluator, reach: Mapping[Position, float], lines: Mapping[Position, str]
-) -> JsonObject:
-    rows: list[JsonObject] = []
+def predictability_metrics(evaluator: Evaluator, reach: Mapping[Position, float]) -> JsonObject:
     opportunities = recorded_opportunities = bits = sparse_opportunities = 0.0
     for k, mass in by_position(reach).items():
         if mass <= 0 or evaluator.facts[k]['turn'] == evaluator.color or evaluator.facts[k]['outcome'] is not None:
@@ -90,36 +74,15 @@ def predictability_metrics(
         opportunities += mass
         data = evaluator.evidence[k]
         total = sum(counts(data))
-        observed = [(r['uci'], sum(counts(r))) for r in data['moves'] if sum(counts(r))]
-        recorded = sum(n for _, n in observed)
+        observed = [n for r in data['moves'] if (n := sum(counts(r)))]
+        recorded = sum(observed)
         coverage = recorded / total if total else 0.0
-        h = entropy(n / recorded for _, n in observed) if recorded else None
-        replies = sorted(
-            [
-                dict(move=m, san=san(k, m), observations=n, probability_given_recorded_reply=n / recorded)
-                for m, n in observed
-            ],
-            key=lambda r: (-r['observations'], r['move']),
-        )
+        h = entropy(n / recorded for n in observed) if recorded else 0.0
         weighted = mass * coverage
         recorded_opportunities += weighted
-        bits += weighted * (h or 0)
-        sparse_opportunities += weighted * (recorded < evaluator.sparse)
-        rows.append(
-            dict(
-                position=k,
-                line=lines[k],
-                reach=mass,
-                observations=total,
-                recorded_reply_observations=recorded,
-                recorded_fraction=coverage,
-                entropy_bits=h,
-                effective_replies=2**h if h is not None else None,
-                entropy_contribution_bits=weighted * (h or 0),
-                sparse=recorded < evaluator.sparse,
-                replies=replies,
-            )
-        )
+        bits += weighted * h
+        if recorded < evaluator.sparse:
+            sparse_opportunities += weighted
     mean = bits / recorded_opportunities if recorded_opportunities else None
     return dict(
         expected_opponent_opportunities=opportunities,
@@ -130,200 +93,6 @@ def predictability_metrics(
         expected_reply_information_bits=bits,
         sparse_recorded_opportunity_fraction=sparse_opportunities / recorded_opportunities
         if recorded_opportunities
-        else None,
-        positions=sorted(rows, key=lambda r: (-r['entropy_contribution_bits'], -r['reach'], r['position'])),
-    )
-
-
-def _pawn_properties_from_squares(own_pawns: list[int], enemy_pawns: list[int], color: bool) -> dict[str, bool]:
-    files = {s & 7 for s in own_pawns}
-    isolated = [s for s in own_pawns if ((s & 7) - 1) not in files and ((s & 7) + 1) not in files]
-    doubled = len(files) < len(own_pawns)
-    if color:
-        enemy_max = [-1] * 8
-        for e in enemy_pawns:
-            ef, er = e & 7, e >> 3
-            if er > enemy_max[ef]:
-                enemy_max[ef] = er
-        passed = any(
-            enemy_max[s & 7] <= (s >> 3)
-            and ((s & 7) == 0 or enemy_max[(s & 7) - 1] <= (s >> 3))
-            and ((s & 7) == 7 or enemy_max[(s & 7) + 1] <= (s >> 3))
-            for s in own_pawns
-        )
-    else:
-        enemy_min = [8] * 8
-        for e in enemy_pawns:
-            ef, er = e & 7, e >> 3
-            if er < enemy_min[ef]:
-                enemy_min[ef] = er
-        passed = any(
-            enemy_min[s & 7] >= (s >> 3)
-            and ((s & 7) == 0 or enemy_min[(s & 7) - 1] >= (s >> 3))
-            and ((s & 7) == 7 or enemy_min[(s & 7) + 1] >= (s >> 3))
-            for s in own_pawns
-        )
-    return dict(
-        isolated=bool(isolated),
-        doubled=doubled,
-        passed=passed,
-        isolated_d_pawn=any((s & 7) == 3 for s in isolated),
-    )
-
-
-def board_fingerprint(position: Position, color: bool) -> tuple[dict[str, str], dict[str, bool]]:
-    categories, features = _board_fingerprint(position, color)
-    return dict(categories), dict(features)
-
-
-@lru_cache(maxsize=32768)
-def _board_fingerprint(
-    position: Position, color: bool
-) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, bool], ...]]:
-    placement = position.split(' ', 1)[0]
-    wp: list[int] = []
-    bp: list[int] = []
-    wq = wr = wb = wn = 0
-    bq = br = bb = bn = 0
-    wk_file: int | None = None
-    bk_file: int | None = None
-    rank = 7
-    file = 0
-    for ch in placement:
-        if ch == '/':
-            rank -= 1
-            file = 0
-        elif '1' <= ch <= '8':
-            file += ord(ch) - 48
-        else:
-            if ch == 'P':
-                wp.append((rank << 3) | file)
-            elif ch == 'p':
-                bp.append((rank << 3) | file)
-            elif ch == 'N':
-                wn += 1
-            elif ch == 'n':
-                bn += 1
-            elif ch == 'B':
-                wb += 1
-            elif ch == 'b':
-                bb += 1
-            elif ch == 'R':
-                wr += 1
-            elif ch == 'r':
-                br += 1
-            elif ch == 'Q':
-                wq += 1
-            elif ch == 'q':
-                bq += 1
-            elif ch == 'K':
-                wk_file = file
-            elif ch == 'k':
-                bk_file = file
-            file += 1
-    wp.sort()
-    bp.sort()
-    own_pawns, opp_pawns = (wp, bp) if color else (bp, wp)
-    own = _pawn_properties_from_squares(own_pawns, opp_pawns, color)
-    opponent = _pawn_properties_from_squares(opp_pawns, own_pawns, not color)
-    own_q, opp_q = (wq > 0, bq > 0) if color else (bq > 0, wq > 0)
-    own_kf, opp_kf = (wk_file, bk_file) if color else (bk_file, wk_file)
-
-    def wing(kf: int | None) -> str:
-        if kf is None:
-            return 'missing'
-        return 'queenside' if kf <= 2 else 'kingside' if kf >= 5 else 'central'
-
-    w0, w1 = wing(own_kf), wing(opp_kf)
-    king_relation = (
-        'opposite wings'
-        if (w0 == 'queenside' and w1 == 'kingside') or (w0 == 'kingside' and w1 == 'queenside')
-        else 'same wing'
-        if w0 == w1 and w0 in ('queenside', 'kingside')
-        else 'at least one central king'
-    )
-    white_mat = f'Q{wq} R{wr} B{wb} N{wn} P{len(wp)}'
-    black_mat = f'Q{bq} R{br} B{bb} N{bn} P{len(bp)}'
-    own_mat, opp_mat = (white_mat, black_mat) if color else (black_mat, white_mat)
-    w_skel = ' '.join(chess.SQUARE_NAMES[s] for s in wp) or 'none'
-    b_skel = ' '.join(chess.SQUARE_NAMES[s] for s in bp) or 'none'
-    categories = (
-        (
-            'queens',
-            'both queens'
-            if own_q and opp_q
-            else 'own queen only'
-            if own_q
-            else 'opponent queen only'
-            if opp_q
-            else 'no queens',
-        ),
-        ('king_placement', king_relation),
-        ('total_pawns', str(len(wp) + len(bp))),
-        ('total_rooks', str(wr + br)),
-        ('material', f'Own {own_mat} / Opponent {opp_mat}'),
-        ('pawn_structure', f'White: {w_skel}; Black: {b_skel}'),
-    )
-    own_bp = wb >= 2 if color else bb >= 2
-    opp_bp = bb >= 2 if color else wb >= 2
-    features = (
-        ('own_isolated', own['isolated']),
-        ('own_doubled', own['doubled']),
-        ('own_passed', own['passed']),
-        ('own_isolated_d_pawn', own['isolated_d_pawn']),
-        ('opponent_isolated', opponent['isolated']),
-        ('opponent_doubled', opponent['doubled']),
-        ('opponent_passed', opponent['passed']),
-        ('opponent_isolated_d_pawn', opponent['isolated_d_pawn']),
-        ('own_bishop_pair', own_bp),
-        ('opponent_bishop_pair', opp_bp),
-    )
-    return categories, features
-
-
-def position_profile(stops: Sequence[JsonObject], color: bool) -> JsonObject:
-    mass = sum(r['reach'] for r in stops)
-    categories: defaultdict[str, defaultdict[str, float]]
-    features: defaultdict[str, float]
-    examples: dict[tuple[str, str], JsonObject]
-    categories, features, examples = defaultdict(lambda: defaultdict(float)), defaultdict(float), {}
-    for row in stops:
-        cats, flags = board_fingerprint(row['position'], color)
-        for name, value in cats.items():
-            categories[name][value] += row['reach']
-            previous = examples.get((name, value))
-            # The most likely example; exact ties go to the first line, so the choice is independent of traversal order.
-            if previous is None or (-row['reach'], row['line'], row['position']) < (
-                -previous['reach'],
-                previous['line'],
-                previous['position'],
-            ):
-                examples[name, value] = row
-        for name, flag in flags.items():
-            features[name] += row['reach'] * flag
-    distributions = (
-        {
-            name: [
-                dict(
-                    value=value,
-                    probability=p / mass,
-                    example_line=examples[name, value]['line'],
-                    example_position=examples[name, value]['position'],
-                )
-                for value, p in sorted(values.items(), key=lambda item: (-item[1], item[0]))
-            ]
-            for name, values in categories.items()
-        }
-        if mass
-        else {}
-    )
-    return dict(
-        scope_mass=mass,
-        distributions=distributions,
-        features={name: p / mass for name, p in features.items()} if mass else {},
-        distinct_pawn_structures=len(categories['pawn_structure']),
-        effective_pawn_structures=2 ** entropy(p / mass for p in categories['pawn_structure'].values())
-        if mass
         else None,
     )
 
@@ -487,15 +256,20 @@ def scope_metrics(
     for (k, move), probability in encounters.items():
         if probability > 1 + 1e-10 and k not in evaluator.loops:
             raise AssertionError('Decision revisited in an acyclic graph')
-        decisions.append(dict(position=k, move=move, san=san(k, move), line=lines[k], reach=min(1.0, probability)))
+        decisions.append(dict(position=k, move=move, reach=min(1.0, probability)))
     reuse = reuse_metrics(decisions, games)
     if not math.isclose(reuse['expected_encounters_per_game'], value[2], abs_tol=1e-10):
         raise AssertionError('Own-decision reach does not reproduce prepared depth')
-    stops = stopping_rows(evaluator, starts, None, lines)
-    profiles = {'all': position_profile(stops, evaluator.color)}
-    for kind in sorted({r['type'] for r in stops}):
-        profiles[kind] = position_profile([r for r in stops if r['type'] == kind], evaluator.color)
-    unknown = sum(r['reach'] for r in stops if r['type'] == 'unresolved_distribution')
+    unknown = 0.0
+    stopping_mass = 0.0
+    for node, mass in reach.items():
+        if mass <= 0:
+            continue
+        for stop in evaluator.stops[node]:
+            s_mass = mass * stop.probability
+            stopping_mass += s_mass
+            if stop.kind == 'unresolved_distribution':
+                unknown += s_mass
     wdl_values = recursive_wdl(evaluator, wdl_values)
     positions = position_reach_rows(evaluator, starts, reach, lines, wdl_values)
     gaps = gap_distribution(evaluator, starts, entry_probability)
@@ -515,14 +289,12 @@ def scope_metrics(
         outcomes=scope_outcomes(evaluator, starts, wdl_values),
         gap_coverage=gaps,
         reuse=reuse,
-        predictability=predictability_metrics(evaluator, reach, lines),
-        position_profiles=profiles,
-        stopping_outcomes=stops,
+        predictability=predictability_metrics(evaluator, reach),
         unresolved_opponent_distribution_mass=unknown,
         validation=dict(
             resolved_score=float(value[0]),
             unresolved_score_mass=float(value[1]),
-            stopping_mass=sum(r['reach'] for r in stops),
+            stopping_mass=stopping_mass,
             depth_reproduced=True,
             unanswered_reach_matches_first_gaps=True,
         ),
@@ -588,17 +360,6 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE, games: Sequence
         ),
     )
     return enrich(result, graph)
-
-
-def compact(report: JsonObject) -> JsonObject:
-    """Drop `stopping_outcomes` when writing to disk; `preparation.json` already stores identical `stops`."""
-    scopes = report.get('scopes')
-    if not isinstance(scopes, list):
-        return report
-    return dict(
-        report,
-        scopes=[{k: v for k, v in scope.items() if k != 'stopping_outcomes'} for scope in scopes],
-    )
 
 
 def main() -> None:

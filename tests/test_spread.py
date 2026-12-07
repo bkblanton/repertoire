@@ -6,7 +6,6 @@ from helpers import data, graph, position
 
 from repertoire.preparation import Evaluator, chess_facts, stopping_rows
 from repertoire.report.format import spread_display
-from repertoire.report_insights import branch_score_spread
 from repertoire.sharpness import recursive_wdl, summarize
 from repertoire.spread import assert_outcomes, mixture, recursive_spread, stopping_counts, variance_bounds
 
@@ -68,7 +67,7 @@ def test_transpositions_reuse_values_and_recursive_spread_matches_stop_ledger(tm
     assert values[g.roots[0]]['standard_deviation'] == pytest.approx(0.4)
     lines = {k: ' '.join(n.path) for k, n in g.nodes.items()}
     ledger = stopping_rows(evaluator, {g.roots[0]: 1.0}, None, lines)
-    assert branch_score_spread(ledger)['variance'] == pytest.approx(values[g.roots[0]]['variance'])
+    assert stop_variance([(r['reach'], r['score']) for r in ledger]) == pytest.approx(values[g.roots[0]]['variance'])
 
 
 def test_entry_and_color_mixtures_include_between_mean_variance():

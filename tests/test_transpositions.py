@@ -151,27 +151,6 @@ def test_prepared_transpositions_hubs_and_report_placement(tmp_path, monkeypatch
     )
     vuln = json.loads(path.with_suffix('.vulnerabilities.json').read_text(encoding='utf-8'))
     trans = vuln['overall']['transpositions']
-    prep = {r['move_san']: r for r in trans['prepared']}
-    assert set(prep) == {'d4', 'Nc3'}
-    d4_row = prep['d4']
-    assert d4_row['cross_chapter'] is True
-    assert d4_row['source_chapters'] == ['c2']
-    assert d4_row['primary_chapters'] == ['c1']
-    assert d4_row['reach'] == pytest.approx(0.20)
-    assert d4_row['move_change_pp'] == pytest.approx(15.0)
-    assert d4_row['preparation_change_pp'] == pytest.approx(10.0)
-    assert d4_row['change_pp'] == pytest.approx(d4_row['move_change_pp'] + d4_row['preparation_change_pp'])
-    assert d4_row['weighted_change_pp'] == pytest.approx(0.20 * 25.0)
-    nc3_row = prep['Nc3']
-    assert nc3_row['change_pp'] == pytest.approx(-15.0)
-
-    hubs = {h['position']: h for h in trans['hubs']}
-    caro_hub = hubs[position('e4 c6 d4 d5 exd5')]
-    assert caro_hub['incoming_routes'] == 2
-    assert caro_hub['reach'] == pytest.approx(0.90)
-    assert caro_hub['primary_reach'] == pytest.approx(0.70)
-    assert caro_hub['transposition_reach'] == pytest.approx(0.20)
-    assert caro_hub['reused_own_moves'] == 1  # 4. Bd3
     assert trans['comment_warnings'] == []
     assert trans['redundant_lines'] == []
 
@@ -181,15 +160,11 @@ def test_prepared_transpositions_hubs_and_report_placement(tmp_path, monkeypatch
     c2_page = (tmp_path / 'chapters' / 'W3.md').read_text(encoding='utf-8')
     assert full.index('### Engine view') < full.index('### Transpositions') < full.index('### Effort and value')
     assert (
-        c2_page.index('## Engine view') < c2_page.index('## Transpositions') < c2_page.index('## Equivalent gap reach')
+        c2_page.index('## Engine view') < c2_page.index('## Transpositions') < c2_page.index('## Move budget')
     )
-    assert '#### Transposition hubs' in full
+    assert '#### Transposition hubs' not in full
     assert '#### Cross-chapter transpositions' in full
-    assert '#### Prepared transpositions' in full
-    assert '**Best prepared transpositions**' in full
-    assert '**Costly prepared transpositions**' in full
-    assert 'engine loss' in full
-    assert '95%:' in full
+    assert '#### Prepared transpositions' not in full
     assert 'Study consistency warnings' not in full
     assert 'Transposition warnings' not in summary
     _check_links(tmp_path)

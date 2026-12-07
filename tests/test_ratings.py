@@ -103,8 +103,6 @@ def test_move_maker_rule_for_both_colors_and_no_child_queries(tmp_path, color, p
 def test_starting_board_local_context_keeps_opponent_response_average_in_the_report(tmp_path):
     from repertoire.ratings import attach
     from repertoire.report.format import opponent_rating
-    from repertoire.report.links import Chapters
-    from repertoire.report.sections import character_section
 
     g = graph(tmp_path, '1. e4 c5 *')
     root, e4, leaf = [position(p) for p in ('', 'e4', 'e4 c5')]
@@ -117,25 +115,16 @@ def test_starting_board_local_context_keeps_opponent_response_average_in_the_rep
     assert black['positions'][root]['local']['mean'] == 1700
     assert 'continuation' not in black['positions'][root]
     assert 'score_evidence' not in black
-    row = dict(
-        position=root,
-        line='(PGN root)',
-        reach=1.0,
-        effective_replies=2.0,
-        recorded_reply_observations=100,
-        sparse=False,
-        replies=[],
-    )
+    row = dict(position=root, line='(PGN root)', reach=1.0, kind='opponent_reply', is_starting_position=True)
     scope = dict(
         id='overall',
-        reuse=dict(reachable_distinct_decisions=0, curve=[], decisions=[]),
+        positions=[row],
+        reuse=dict(reachable_distinct_decisions=0, curve=[]),
         predictability=dict(
             effective_replies=2.0,
             recorded_reply_coverage=1.0,
             sparse_recorded_opportunity_fraction=0.0,
-            positions=[row],
         ),
-        position_profiles={'all': dict(effective_pawn_structures=1.0, distributions={}, features={})},
     )
     bundle = dict(
         report=dict(color='black', chapters=[], events=[]),
@@ -144,8 +133,6 @@ def test_starting_board_local_context_keeps_opponent_response_average_in_the_rep
     )
     attach(bundle)
     assert row['opponent_rating']['mean'] == 1700
-    rendered = '\n'.join(character_section(scope, Chapters(bundle['report']), 1))
-    assert '| [(PGN root)](https://lichess.org/analysis/standard/' in rendered and '| 1,700 |' in rendered
     white = Context(Evaluator(g, chess.WHITE, evidence, chess_facts(g, chess.WHITE, evidence)), {root: 1}).inventory()
     assert white['positions'][root]['local']['mean'] is None
     assert opponent_rating(white['positions'][root]['local']) == 'n/a (no preceding opponent move)'
@@ -300,7 +287,7 @@ def test_cache_only_ledger_preserves_scores_and_has_no_overall_mean(tmp_path, mo
     assert 'Opponent rating' in full and 'at entry' in chapters and 'in the scored games' in chapters
     assert '\u2014' not in full + chapters
     assert 'Rating Δ vs parent' in full
-    changed = path.with_suffix('.character.json')
+    changed = path.with_suffix('.preparation.json')
     changed.write_bytes(changed.read_bytes() + b'\n')
     before = (tmp_path / 'report.md').read_bytes()
     with pytest.raises(ValueError, match='supporting analysis changed'):

@@ -9,10 +9,8 @@ from .format import (
     bounded_delta_points,
     bounded_score,
     count,
-    delta_points,
     engine_mean,
     escape,
-    gain_split,
     gap_percentage,
     interval_cell,
     line,
@@ -20,7 +18,6 @@ from .format import (
     number,
     opponent_rating,
     percentage,
-    position_reach_label,
     rating_difference,
     reach_cell,
     score_bounds,
@@ -29,7 +26,7 @@ from .format import (
     weighted,
 )
 from .links import Chapters
-from .markdown import Cell, drop_uniform, table
+from .markdown import Cell, table
 
 
 def chapter_table(
@@ -96,42 +93,6 @@ def engine_cell(exits: JsonObject) -> str:
     return engine_mean(exits['engine_score']) + (f'<br>covers {percentage(share)}' if share < 0.995 else '')
 
 
-def own_move_table(rows: Iterable[JsonObject], scope: JsonObject, refs: Chapters, strongest: bool = False) -> list[str]:
-    """Our moves against the database score of the position they are played from."""
-    refs = refs.for_scope(scope.get('id'))
-    return table(
-        [
-            'Line',
-            'Chapter source',
-            move_reach_label(scope),
-            'Database score<br>Position / move',
-            'Repertoire score',
-            'Score spread',
-            'Gain' if strongest else 'Drag',
-            'Gain split',
-            'Games',
-            'Opponent rating',
-        ],
-        [
-            [
-                refs.move_cell(r),
-                refs.sources(r),
-                reach_cell(r['branch_reach']),
-                percentage(r['reference_score']) + ' / ' + percentage(r.get('move_database_score')),
-                percentage(r['move_score']),
-                spread_display(r.get('move_spread')),
-                delta_points(r['move_score'], r['reference_score'], drag=not strongest)
-                + '<br>95%: '
-                + interval_cell(r.get('local_gain_interval_pp' if strongest else 'local_drop_interval_pp')),
-                gain_split(r),
-                count(r['parent_sample_count']),
-                opponent_rating(r.get('opponent_rating')),
-            ]
-            for r in rows
-        ],
-    )
-
-
 def reply_table(rows: Iterable[JsonObject], scope: JsonObject, refs: Chapters, prepared: bool) -> list[str]:
     """Unprepared replies stop preparation, so only the spread before the reply is informative."""
     spread_header = 'Score spread<br>Before / after' if prepared else 'Score spread before reply'
@@ -189,47 +150,6 @@ def position_games(row: JsonObject) -> str:
     if games is None:
         return 'unavailable'
     return count(games) + ('†' if len(row.get('unprepared_origins', [])) > 1 else '')
-
-
-def position_contribution_table(rows: Iterable[JsonObject], scope: JsonObject, refs: Chapters) -> list[str]:
-    refs = refs.for_scope(scope.get('id'))
-
-    def kind(row: JsonObject) -> str:
-        if row['kind'] == 'terminal':
-            return 'Game over'
-        if row['score_basis'] == 'database':
-            return 'Unprepared reply'
-        return 'Prepared endpoint' if row['kind'] == 'theory_leaf' else 'Prepared position'
-
-    headers, values = drop_uniform(
-        [
-            'Position',
-            'Chapter source',
-            'Position type',
-            position_reach_label(scope),
-            'Score',
-            'Score spread',
-            'Contribution',
-            'Games',
-            'Opponent rating',
-        ],
-        [
-            [
-                position_label(r, refs.color, refs),
-                refs.sources(r),
-                kind(r),
-                reach_cell(r['reach']),
-                percentage(r['score']),
-                spread_display(r.get('branch_score_spread')),
-                weighted(r['contribution_pp']),
-                position_games(r),
-                opponent_rating(r.get('opponent_rating')),
-            ]
-            for r in rows
-        ],
-        {'Position type'},
-    )
-    return table(headers, values)
 
 
 def opening_table(

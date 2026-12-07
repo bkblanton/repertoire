@@ -38,8 +38,7 @@ def test_cached_endpoint_replies_merge_transposed_gaps_and_scores(tmp_path):
     assert values[g.roots[0]][KNOWN] == pytest.approx(0.32)
     assert ev.values[g.roots[0]][0] == pytest.approx(0.32)
     assert sum(forward(m, order, raw, root)[0].values()) == pytest.approx(1.0)
-    opportunities = result['predictability']['positions']
-    assert next(r for r in opportunities if r['position'] == endpoint)['reach'] == pytest.approx(0.4)
+    assert result['predictability']['expected_opponent_opportunities'] == pytest.approx(3.3)
 
 
 @pytest.mark.parametrize('color', [True, False])

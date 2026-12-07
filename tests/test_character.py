@@ -4,10 +4,8 @@ from helpers import data, graph, position, run_fixture, sample
 
 from repertoire.character import (
     analyze,
-    board_fingerprint,
     entropy,
     exposure,
-    position_profile,
     reuse_metrics,
     scope_metrics,
 )
@@ -42,16 +40,13 @@ def test_known_branching_entropy_and_depth(tmp_path):
     # fixture supplies only aggregate counts for it, without reply rows.
     assert p['expected_opponent_opportunities'] == pytest.approx(2.8)
     assert p['recorded_reply_coverage'] == pytest.approx(2 / 2.8)
-    assert result['position_profiles']['deviation']['scope_mass'] == pytest.approx(0.2)
-    assert result['position_profiles']['no_recorded_continuation']['scope_mass'] == pytest.approx(0.8)
-    deviation = next(r for r in result['stopping_outcomes'] if r['type'] == 'deviation')
-    assert deviation['position'] == position('e4 e5 Nf3 d6')
+    deviation_pos = position('e4 e5 Nf3 d6')
     ranked = {r['position']: r for r in result['positions']}
-    assert ranked[deviation['position']]['kind'] == 'unprepared_reply'
-    assert ranked[deviation['position']]['to_move'] == 'white'
-    assert ranked[deviation['position']]['reach'] == pytest.approx(0.2)
-    assert deviation['position'] not in evidence
-    reply = ranked[deviation['position']]
+    assert ranked[deviation_pos]['kind'] == 'unprepared_reply'
+    assert ranked[deviation_pos]['to_move'] == 'white'
+    assert ranked[deviation_pos]['reach'] == pytest.approx(0.2)
+    assert deviation_pos not in evidence
+    reply = ranked[deviation_pos]
     assert reply['database_score'] == pytest.approx(0.3) and reply['games'] == 20
     assert reply['games_source'] == 'parent_move_rows' and reply['repertoire_score'] is None
     parent = ranked[position('e4 e5 Nf3')]
@@ -64,9 +59,6 @@ def test_known_branching_entropy_and_depth(tmp_path):
     leaf = ranked[position('e4 e5 Nf3 Nc6 Bb5')]
     assert leaf['kind'] == 'opponent_reply' and leaf['reach'] == pytest.approx(0.8)
     assert leaf['repertoire_score'] == pytest.approx(0.2) and leaf['games'] == 100
-
-    for distribution in result['position_profiles']['all']['distributions'].values():
-        assert sum(r['probability'] for r in distribution) == pytest.approx(1)
 
 
 @pytest.mark.parametrize('white', [True, False])
@@ -100,8 +92,6 @@ def test_transposition_counts_one_shared_decision(tmp_path, white):
     assert result['reuse']['reachable_distinct_decisions'] == 5
     assert result['reuse']['expected_encounters_per_game'] == pytest.approx(3)
     assert result['reuse']['curve'][1]['expected_distinct_decisions'] == pytest.approx(3.96)
-    bishops = [r for r in result['reuse']['decisions'] if r['san'] in ('Bg2', 'Bg7')]
-    assert len(bishops) == 1 and bishops[0]['reach'] == pytest.approx(1)
     positions = result['positions']
     assert len({r['position'] for r in positions}) == len(positions)
     assert all(r['repertoire_score'] == (1 if white else 0) for r in positions)
@@ -109,7 +99,7 @@ def test_transposition_counts_one_shared_decision(tmp_path, white):
     assert sorted(r['games'] for r in positions) == [100] * (len(positions) - 1) + [200]
     root = next(r for r in positions if r['position'] == g.roots[0])
     assert root['reach'] == pytest.approx(1)  # our 40/60 mixture does not split the position
-    bishop_position = bishops[0]['position']
+    bishop_position = next(k for k, n in g.nodes.items() if 'f1g2' in n.edges or 'f8g7' in n.edges)
     shared = [r for r in positions if r['position'] == bishop_position]
     assert len(shared) == 1 and shared[0]['reach'] == pytest.approx(1)
     from repertoire.evaluate import reaches
@@ -162,26 +152,6 @@ def test_endpoint_without_recorded_replies_is_unavailable_not_perfect_predictabi
     assert result['predictability']['recorded_reply_coverage'] == 0
     assert result['reuse']['reachable_distinct_decisions'] == 1
     assert all(row['expected_distinct_decisions'] == 1 for row in result['reuse']['curve'])
-
-
-def test_board_features_and_weighted_skeletons():
-    board = chess.Board('b5k1/8/2p1p3/3p4/2BP4/P7/P7/2KQ1B2 w - - 0 1')
-    from repertoire.graph import key
-
-    cats, flags = board_fingerprint(key(board), True)
-    assert cats['queens'] == 'own queen only'
-    assert cats['king_placement'] == 'opposite wings'
-    assert flags['own_isolated_d_pawn'] and flags['own_doubled'] and flags['own_passed']
-    assert flags['own_bishop_pair'] and not flags['opponent_bishop_pair']
-    reverse = board_fingerprint(key(board), False)
-    assert reverse[0]['queens'] == 'opponent queen only'
-    assert reverse[1]['opponent_isolated_d_pawn']
-    stops = [dict(position=key(board), reach=0.25, line='custom'), dict(position=position(''), reach=0.75, line='root')]
-    p = position_profile(stops, True)
-    assert p['features']['own_isolated_d_pawn'] == 0.25
-    assert p['effective_pawn_structures'] == pytest.approx(2 ** entropy([0.25, 0.75]))
-    assert p['distinct_pawn_structures'] == 2
-    assert sum(r['probability'] for r in p['distributions']['pawn_structure']) == 1
 
 
 @pytest.mark.parametrize('multiple_entries', [False, True])

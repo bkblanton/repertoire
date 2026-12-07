@@ -26,6 +26,7 @@ FAMILIES: tuple[Family, ...] = (
 )
 # Companions built from other companions, which must still match the files they were built from.
 SUPPORTED: dict[str, set[str]] = {
+    'ratings': {'preparation'},
     'insights': {'preparation', 'character', 'vulnerabilities', 'openings'},
     'engine': {'preparation', 'vulnerabilities'},
 }
@@ -100,23 +101,6 @@ def load(paths: Iterable[str | Path], strict: bool = True, require_complete: boo
                     if strict:
                         raise ValueError(f'{companion}: {reason}; rebuild the analyses')
                 else:
-                    if family == 'ratings':
-                        for supporting, expected_hash in m.get('supporting_sha256', {}).items():
-                            supporting_digest = companion_digests.get(supporting)
-                            if supporting_digest is None:
-                                supporting_path = path.with_suffix(f'.{supporting}.json')
-                                supporting_digest = (
-                                    cached_file_sha256(supporting_path) if supporting_path.exists() else None
-                                )
-                            if supporting_digest != expected_hash or supporting not in bundle:
-                                reason = 'supporting analysis changed since rating generation'
-                                if strict:
-                                    raise ValueError(f'{companion}: {reason}; regenerate ratings before combining')
-                                break
-                        if set(m.get('supporting_sha256', {})) != {'preparation', 'character', 'vulnerabilities'}:
-                            reason = 'missing rating provenance'
-                            if strict:
-                                raise ValueError(f'{companion}: {reason}')
                     if family in SUPPORTED:
                         if set(m.get('supporting_sha256', {})) != SUPPORTED[family]:
                             reason = f'missing {family} provenance'
@@ -279,7 +263,6 @@ def attach_insights(bundle: Bundle) -> None:
     for sid, scope in characters.items():
         if sid in insights:
             scope_ins = insights[sid]
-            scope['gap_priorities'] = scope_ins['gaps']
             scope['branch_score_spread'] = scope_ins['branch_score_spread']
             scope_spreads = scope_ins.get('position_spreads', {})
             inherits = scope_ins.get('inherits_from') == 'overall'
@@ -294,10 +277,6 @@ def attach_insights(bundle: Bundle) -> None:
         row['branch_score_spread'] = added.get('branch_score_spread')
         for entry in row['entries']:
             entry['branch_score_spread'] = added.get('entries', {}).get(entry['position'])
-    for scope in bundle.get('openings', {}).get('chapters', []):
-        spreads = insights.get(scope['id'], {}).get('opening_spreads', {})
-        for row in scope['openings']:
-            row['branch_score_spread'] = spreads.get(row['id'])
     stop_spread_cache: dict[tuple[int, int, int, float | None], JsonObject] = {}
     for scope in [
         bundle.get('vulnerabilities', {}).get('overall', {}),
@@ -358,12 +337,6 @@ def attach_insights(bundle: Bundle) -> None:
                             ms = stopping_counts(c, color, fixed)
                             stop_spread_cache[key] = ms
                         row['move_spread'] = ms
-        for row in scope.get('transpositions', {}).get('prepared', []):
-            move_entry = added.get(row['id'])
-            if move_entry is None and inherits:
-                move_entry = overall_moves.get(row['id'])
-            if move_entry:
-                row.update(move_entry)
 
 
 def attach_engine(bundle: Bundle) -> None:
@@ -381,8 +354,6 @@ def attach_engine(bundle: Bundle) -> None:
             row['engine'] = moves.get(row['id'])
         for row in scope.get('free_transpositions', []):
             row['engine'] = transpositions.get(row['id'])
-        for row in scope.get('transpositions', {}).get('prepared', []):
-            row['engine'] = moves.get(row['id'])
 
 
 def scope_by_id(data: JsonObject | None, key: str = 'scopes') -> dict[str, JsonObject]:

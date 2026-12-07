@@ -239,90 +239,13 @@ def opening_row(
     opening: JsonObject,
     region: Collection[Position],
     wdl: Mapping[Position, np.ndarray],
-    held: Weights | None = None,
 ) -> tuple[JsonObject, list[JsonObject]] | None:
-    """An opening's reach and first-entry cohort from `roots`, or None when no game reaches it.
-
-    `held` is start mass whose games are already in the opening when they arrive; it counts at its start.
-    """
-    entries: list[JsonObject]
+    """An opening's reach and first-entry cohort from `roots`, or None when no game reaches it."""
     entries, total, missed = first_entries(evaluator, roots, region) if roots else ([], 0.0, 0.0)
-    if held:
-        more, extra, _ = first_entries(evaluator, held, {*region, *map(position_of, held)})
-        entries, total = entries + more, total + extra
     if not total:
         return None
     row = dict(**opening, reach=total, not_reached_probability=missed, **cohort(evaluator, entries, total, wdl))
     return row, entries
-
-
-def chapter_openings(
-    evaluators: Evaluators,
-    saved: JsonObject,
-    catalog: Mapping[str, JsonObject],
-    regions: Mapping[str, set[Position]],
-    initials: Mapping[str, Mapping[Position, Mapping[str | None, float]]],
-) -> list[JsonObject]:
-    """Openings reached in the games that enter each chapter, as a share of those games.
-
-    Games already in an opening when they enter, by their name flow at the entry, count at the entry; the
-    rest follow the overall first-arrival rule from the chapter's first-entry weights under its comparison
-    policy. Per-entry rows are reduced to their origins, which the insights stage needs for the score spread.
-    """
-    wdls: dict[int, dict[Position, np.ndarray]] = {}
-    scopes: list[JsonObject] = []
-    for chapter in saved['chapters']:
-        starts = chapter_starts(chapter)
-        if not starts:
-            scopes.append(dict(id=chapter['id'], status=Status.UNRESOLVED_ENTRY_WEIGHTS, openings=[]))
-            continue
-        evaluator = evaluators(chapter['id'])
-        evaluator.evaluate(starts)
-        wdl = wdls.get(id(evaluator))
-        if wdl is None or len(wdl) < len(evaluator.values):
-            wdl = wdls[id(evaluator)] = recursive_wdl(evaluator, wdl)
-        total = sum(starts.values())
-        starts = {k: w / total for k, w in starts.items()}
-        # Skip openings no game from this chapter can arrive at; first_entries walks the whole graph.
-        seen: set[Position] = set()
-        for k, mass in evaluator.reaches(starts).items():
-            if mass > 0:
-                seen.add(position_of(k))
-                for move, p, kind, _, _ in evaluator.stops[k]:
-                    if kind == 'deviation' and p > 0:
-                        seen.add(evaluator.facts[position_of(k)]['after'][move][0])
-        # The share of each entry's games already inside each opening, broader parents included.
-        inside: defaultdict[str, dict[Position, float]] = defaultdict(dict)
-        for k, names in initials[chapter['id']].items():
-            for name, share in names.items():
-                for category in [] if name is None else [name, *catalog[name]['parent_ids']]:
-                    inside[category][k] = inside[category].get(k, 0.0) + share
-        rows: list[JsonObject] = []
-        for identity, opening in catalog.items():
-            if seen.isdisjoint(regions[identity]) and identity not in inside:
-                continue
-            shares = inside.get(identity, {})
-            held = {k: w * min(1.0, shares[k]) for k, w in starts.items() if shares.get(k)}
-            rest = {k: w - held.get(k, 0.0) for k, w in starts.items() if w - held.get(k, 0.0) > 1e-15}
-            result = opening_row(evaluator, rest, opening, regions[identity], wdl, held)
-            if result is None:
-                continue
-            row = result[0]
-            row['origins'] = [
-                dict(origin, node=origin.get('node', entry['position']))
-                for entry in row.pop('entries')
-                for origin in entry['origins']
-            ]
-            del row['validation']
-            rows.append(row)
-        scopes.append(
-            dict(
-                id=chapter['id'],
-                status=Status.RESOLVED,
-                openings=sorted(rows, key=lambda r: (-r['reach'], r['name'], r['eco'])),
-            )
-        )
-    return scopes
 
 
 def chapter_main_opening(
@@ -430,10 +353,9 @@ def chapter_sources(
     saved: JsonObject,
     exact: Mapping[Position, str],
     overall_flows: Mapping[Position, Mapping[str | None, float]],
-    initials: dict[str, dict[Position, dict[str | None, float]]] | None = None,
     entry_flows: dict[str, dict[Position, dict[str | None, float]]] | None = None,
 ) -> list[JsonObject]:
-    """Most common opening source per board in each scope; `initials` collects each chapter's entry name flow."""
+    """Most common opening source per board in each scope."""
     scopes: list[JsonObject] = [
         dict(id='overall', positions={k: most_common_source(v) for k, v in overall_flows.items()}, entry_sources={})
     ]
@@ -457,8 +379,6 @@ def chapter_sources(
                 raise AssertionError('Positive chapter entry lacks name flow under its comparison policy')
             initial[k] = {identity: mass / total for identity, mass in incoming.items()}
             scope['entry_sources'][k] = most_common_source(incoming)
-        if initials is not None:
-            initials[chapter['id']] = initial
         value = evaluator.evaluate(starts)
         if not math.isclose(value[0], chapter['score']['resolved_contribution'], abs_tol=1e-10) or not math.isclose(
             value[1], chapter['score']['unresolved_mass'], abs_tol=1e-10
@@ -829,24 +749,22 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
         row['chapter_ids'] = [c['id'] for c in graph.chapters if c['id'] in chapter_ids]
         rows.append(row)
     _, classified_reach, _ = first_entries(evaluator, roots, set(exact))
-    initials: dict[str, dict[Position, dict[str | None, float]]] = {}
     entry_flows: dict[str, dict[Position, dict[str | None, float]]] = {}
-    sources = chapter_sources(evaluators, saved, exact, flows, initials, entry_flows)
-    chapters = chapter_openings(evaluators, saved, catalog, regions, initials)
+    sources = chapter_sources(evaluators, saved, exact, flows, entry_flows)
     source_by_id = {s['id']: s for s in sources}
-    saved_by_id = {c['id']: c for c in saved['chapters']}
     cached_routes: dict[int, dict[Position, Route]] = {}
-    for scope in chapters:
-        cid = scope['id']
-        if scope.get('status') != Status.RESOLVED:
-            scope['main_opening'] = None
+    chapters: list[JsonObject] = []
+    for chapter in saved['chapters']:
+        cid = chapter['id']
+        if not chapter_starts(chapter):
+            chapters.append(dict(id=cid, status=Status.UNRESOLVED_ENTRY_WEIGHTS, main_opening=None))
             continue
         ch_eval = evaluators(cid)
         if id(ch_eval) not in cached_routes:
             cached_routes[id(ch_eval)] = ch_eval.routes(roots)
-        scope['main_opening'] = chapter_main_opening(
+        main = chapter_main_opening(
             ch_eval,
-            saved_by_id[cid],
+            chapter,
             roots,
             catalog,
             exact,
@@ -854,6 +772,7 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
             source_by_id.get(cid, {}).get('positions', {}),
             root_routes=cached_routes[id(ch_eval)],
         )
+        chapters.append(dict(id=cid, status=Status.RESOLVED, main_opening=main))
     analysis.require_source('opening analysis')
     return dict(
         color=saved['color'],

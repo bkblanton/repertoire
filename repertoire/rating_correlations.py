@@ -134,8 +134,6 @@ def load_color(path: str | Path) -> JsonObject:
             )
         ):
             raise ValueError(f'{name} does not match the saved score snapshot')
-    if ratings['manifest']['supporting_sha256']['vulnerabilities'] != hashes['vulnerabilities']:
-        raise ValueError('Ratings reference a different vulnerability snapshot')
     scopes = {s['id']: s for s in ratings['scopes']}
     chapter_rows: list[JsonObject]
     position_sets: list[set[Position]]

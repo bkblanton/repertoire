@@ -55,7 +55,7 @@ from .session import (
 COMPARISON_CODE = ('compare.py', 'alternatives.py')
 FAMILIES = ('vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine')
 DEPENDENCIES = {
-    'ratings': ('preparation', 'character', 'vulnerabilities'),
+    'ratings': ('preparation',),
     'insights': ('preparation', 'character', 'vulnerabilities', 'openings'),
     'engine': ('preparation', 'vulnerabilities'),
 }

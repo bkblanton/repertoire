@@ -125,21 +125,16 @@ def test_dominators_follow_every_route():
     assert idom == {'a': None, 'b': 'a', 'c': 'a', 'd': 'a', 'e': 'd'}
 
 
-def test_effort_ranks_disjoint_pruning_lines_and_rare_moves(scored):
+def test_effort_ranks_rare_moves_and_chapter_decisions(scored):
     path, cache, saved = scored
     result = analyze(path, cache)
     rows = {r['id']: r for r in result['overall']['all_signed_rows'] if r['kind'] == 'own'}
     effort = result['overall']['effort']
-    root = next(r for r in rows.values() if r['position'] == position(''))
-    assert root['decisions_dropped'] == len(rows)
     for row in rows.values():
-        assert row['drop_value_pp'] == pytest.approx(row['branch_reach'] * row['local_gain_pp'])
-        expected = row['drop_value_pp'] * (1 - row['branch_reach']) ** effort['recent_games']
+        expected = row['branch_reach'] * row['local_gain_pp'] * (1 - row['branch_reach']) ** effort['recent_games']
         assert row['review_priority_pp'] == pytest.approx(expected)
     ranked = [rows[i] for i in effort['review']]
     assert ranked == sorted(ranked, key=lambda r: -r['review_priority_pp'])
-    pruned = [rows[i] for i in effort['pruning']]
-    assert all(r['decisions_dropped'] >= effort['prune_min_decisions'] for r in pruned)
     assert effort['decisions'] == len(rows)
     counts = {c['id']: c['decisions'] for c in effort['chapters']}
     for chapter in saved['chapters']:

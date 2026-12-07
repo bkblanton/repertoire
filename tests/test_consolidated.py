@@ -8,7 +8,7 @@ from helpers import check_score_tables, run_fixture
 
 from repertoire.character import analyze as character
 from repertoire.report.bundle import load
-from repertoire.report.derive import combined_overall, exit_points, non_sparse_rows, position_contributions
+from repertoire.report.derive import combined_overall, exit_points
 from repertoire.report.format import (
     bounded_delta_per_depth,
     centipawn_delta,
@@ -30,7 +30,6 @@ from repertoire.report.sections import (
     common_positions_for_scope,
     common_positions_section,
     exits_section,
-    strengths_section,
     vulnerabilities_section,
 )
 
@@ -82,9 +81,9 @@ def test_full_and_summary_preserve_metrics_sources_and_separate_reply_tables(com
     assert 'Prepared opponent replies' in '\n'.join([full, *chapters])
     assert '**Unprepared opponent replies**' not in '\n'.join([full, *chapters])  # no positive unprepared drag here
     assert 'No resolved, reachable results in this category.' not in full
-    assert '### Strengths' in full
+    assert '### Strengths' not in full
     assert 'Strongest and weakest stopping outcomes' not in full
-    assert 'Preparation, replies, and resulting positions' in full
+    assert 'Preparation reuse' in full
     assert 'Most frequently used own decisions' not in full
     assert all('## Most common positions' in page and '## Where preparation ends' in page for page in chapters)
     assert 'Chapter-by-chapter analysis' not in full and '#### W1.' not in full
@@ -138,7 +137,7 @@ def test_equivalent_gap_reach_in_overall_and_chapter_reports(complete):
                 [metrics['entry_probability'] * p for p in metrics['equivalent_gap_reach_bounds']]
             )
         assert f'**Gaps:** adds {gap_percentage(metrics, weighted=True)} to the White equivalent gap reach' in page
-        assert '## Equivalent gap reach' in page
+        assert '## Equivalent gap reach' not in page
     assert 'so reaches and scores are not additive' in full
 
 
@@ -163,11 +162,9 @@ def test_recursive_sharpness_in_overall_and_every_chapter(complete):
     summary = (path.parent / 'summary.md').read_text(encoding='utf-8')
     assert '| Score spread |' in full and '| Score spread |' in summary
     assert '| Sharpness |' not in full + summary
-    assert '**Outcome volatility:**' in full
-    # Volatility barely varies between scopes, so it stays in spread breakdowns rather than headlines.
     assert 'Outcome volatility' not in summary and 'outcome volatility **' not in full
     pages = chapter_pages(path.parent, report)
-    assert all('outcome volatility **' not in page and 'Outcome volatility (0%-100%)' in page for page in pages)
+    assert all('outcome volatility **' not in page and '## Branch score spread' not in page for page in pages)
     scopes = {s['id']: s for s in bundle['character']['scopes']}
     for sid, score in [
         ('overall', bundle['report']['overall']),
@@ -286,7 +283,8 @@ def test_rating_correlations_render_beside_depth_and_reject_stale_inputs(complet
     assert '[Opponent rating and score improvement](#rating-correlations)' in full
     assert '| -1.000 | -5.000% |' in full
     assert 'reach-weighted mean continuation score' in full and 'These are point estimates.' in full
-    assert '<summary>Prepared replies, unprepared replies, and larger samples</summary>' in full
+    assert '**Prepared replies, unprepared replies, and larger samples**' in full
+    assert '<summary>Prepared replies, unprepared replies, and larger samples</summary>' not in full
     originals = {name: (path.parent / name).read_bytes() for name in ('report.md', 'summary.md')}
     hashes = result['results']['white']['provenance']['hashes']
     for family in ('score', 'ratings', 'vulnerabilities'):
@@ -396,7 +394,7 @@ def test_entire_cached_pipeline_keeps_two_readable_reports(tmp_path, monkeypatch
     assert str(tmp_path) not in full and tmp_path.as_posix() not in full
     assert '(data/white.vulnerabilities.json)' in full
     assert 'point estimates from the observed database counts' in full
-    assert '### Strengths' in full
+    assert '### Strengths' not in full
     assert 'Strongest and weakest stopping outcomes' not in full
     assert 'not generated' not in full
     assert (data / '.report-index.json').exists()
@@ -722,11 +720,9 @@ def test_sparse_rankings_filter_before_limits_and_keep_summary_consistent(comple
             reached('e4 e6', 'Supported reached position', 0.3, 100),
         ],
     )
-    full = '\n'.join(vulnerabilities_section(scope, refs, 1) + strengths_section(scope, positions, refs, 1))
+    full = '\n'.join(vulnerabilities_section(scope, refs, 1))
     assert 'EXCLUDED_' not in full
-    assert 'Supported own move' in full
     assert 'Supported prepared reply' in full and 'Supported unprepared reply' in full
-    assert 'Supported reached position' in full
     bundle['vulnerabilities']['overall'] = scope
     bundle['character']['scopes'][0] = positions
     summary = summary_report([bundle])
@@ -740,58 +736,6 @@ def test_sparse_rankings_filter_before_limits_and_keep_summary_consistent(comple
         '### Largest position contributions',
     ):
         assert removed not in summary
-
-
-@pytest.mark.parametrize('color', ['white', 'black'])
-def test_position_contributions_include_intermediate_boards_and_cached_unprepared_replies(color):
-    def row(label, reach, score, kind='opponent_reply', games=100, **extra):
-        return dict(
-            position=label,
-            line=label,
-            reach=reach,
-            kind=kind,
-            games=games,
-            to_move='black' if color == 'white' else 'white',
-            is_starting_position=False,
-            repertoire_score=score,
-            database_score=0.1,
-            **extra,
-        )
-
-    root = row('starting board', 1.0, 0.99)
-    root['is_starting_position'] = True
-    scope = dict(
-        id='chapter',
-        positions=[
-            root,
-            row('1.e4', 1.0, 0.57),
-            row('1.e4 e5', 0.5, 0.62, kind='own_move'),
-            row('1.e4 e5 2.Nc3', 0.5, 0.62),
-            dict(
-                row('unprepared transposed reply', 0.3, None, kind='unprepared_reply'),
-                database_score=0.8,
-                unprepared_origins=[dict(reach=0.1, games=100), dict(reach=0.2, games=100)],
-            ),
-            row('prepared endpoint', 0.2, 0.85, kind='theory_leaf'),
-            row('unresolved', 0.9, None, kind='unresolved_distribution'),
-            row('sparse position', 0.9, 0.99, games=10),
-            row('unknown local games', 0.9, 0.99, games=None),
-        ],
-    )
-    ranked = non_sparse_rows(position_contributions(scope, color))
-    assert [r['line'] for r in ranked] == ['1.e4', '1.e4 e5 2.Nc3', 'unprepared transposed reply', 'prepared endpoint']
-    assert [r['contribution_pp'] for r in ranked] == pytest.approx([57.0, 31.0, 24.0, 17.0])
-    assert ranked[2]['score'] == 0.8 and ranked[2]['score_basis'] == 'database'
-    assert sum(r['contribution_pp'] for r in ranked) > 100  # overlapping continuation values are not additive
-    refs = Chapters(dict(color=color, chapters=[]))
-    displayed = '\n'.join(strengths_section(None, scope, refs, 2))
-    assert '| [1. e4](' in displayed and '| [1. e4 e5 2. Nc3](' in displayed
-    assert 'prepared endpoint' not in displayed
-    assert 'Position reach after chapter entry' in displayed
-    assert 'Rows overlap, so do not add them' in displayed
-    # Both displayed rows are prepared positions, so the uniform type column is dropped.
-    assert '| Position type |' not in displayed and weighted(57.0) == '57.0%' and '| 57.0% |' in displayed
-    assert check_score_tables(displayed) == 0
 
 
 def score_bundle(color, score, baseline, depth, chapters, games):
@@ -976,14 +920,12 @@ def test_combined_row_and_elo_are_rendered_in_both_documents(complete, monkeypat
             'Most common positions',
             'Openings reached',
             'Vulnerabilities',
-            'Strengths',
             *(['Transpositions'] if '### Transpositions' in subsection else []),
             'Effort and value',
             'Move budget',
             'Equivalent gap reach',
             'Prepared-depth distribution',
-            'Branch score spread',
-            'Preparation, replies, and resulting positions',
+            'Preparation reuse',
             'Score and evidence limits',
             'Uncertainty priorities and prior sensitivity',
         ]
@@ -1175,12 +1117,12 @@ def test_chapter_common_positions_use_conditional_reach_and_alternative_policy(t
         assert '\n## Most common positions\n' in block
         assert 'Position reach after chapter entry' in block
         assert ' cp)' in block and 'Opponent rating' in block
-        assert block.index('\n## Most common positions\n') < block.index('\n## Strengths\n')
+        assert block.index('\n## Most common positions\n') < block.index('\n## Vulnerabilities\n')
         assert chapter['url'] in block
     alternative = next(c for c in report['chapters'] if c['id'] == 'tarrasch')
     assert alternative['score']['entry_probability'] == pytest.approx(0.6)
     block = (tmp_path / 'chapters' / 'W2.md').read_text(encoding='utf-8')
-    block = block.split('<a id="white-chapter-2-common-positions"></a>', 1)[1].split('## Strengths', 1)[0]
+    block = block.split('<a id="white-chapter-2-common-positions"></a>', 1)[1].split('## Vulnerabilities', 1)[0]
     assert '| [1. e4 e6 2. d4 d5 3. Nd2 Nf6 4. e5](' in block
     assert '| 100.0%<br>every game | 90.0% |' in block  # conditional on entry, not multiplied by the 60% reach
     overall = text.split('### Most common positions', 1)[1].split('### Openings reached', 1)[0]
@@ -1308,11 +1250,8 @@ def test_delta_per_depth_bounds_and_formatting():
 
 
 def test_delta_per_depth_in_chapter_tables_and_effort_section(complete):
-    from repertoire.report.links import bundle_refs
-    from repertoire.report.sections import effort_section
-
     path, report = complete
-    bundles = generate([path])
+    generate([path])
     full = (path.parent / 'report.md').read_text(encoding='utf-8')
     summary = (path.parent / 'summary.md').read_text(encoding='utf-8')
     pages = chapter_pages(path.parent, report)
@@ -1321,27 +1260,5 @@ def test_delta_per_depth_in_chapter_tables_and_effort_section(complete):
     assert all('| Delta<br>Per depth |' in page for page in pages)
     effort_block = full.split('### Effort and value', 1)[1].split('### Move budget', 1)[0]
     assert '**Chapters by edge per move**' in effort_block
-    assert '**Chapters by delta per prepared depth**' in effort_block
-    assert effort_block.index('**Chapters by edge per move**') < effort_block.index(
-        '**Chapters by delta per prepared depth**'
-    )
-    ranked_block = effort_block.split('**Chapters by delta per prepared depth**', 1)[1].split(
-        '**Lines to consider pruning**', 1
-    )[0]
-    assert '| Chapter | Chapter reach | Delta | Prepared depth | Per depth |' in ranked_block
-    rows = [row for row in ranked_block.splitlines() if row.startswith('| [')]
-    assert len(rows) == len(report['chapters'])
-    per_depths = [float(row.strip('|').split('|')[-1].strip().rstrip('%')) for row in rows]
-    assert per_depths == sorted(per_depths, reverse=True)
-    # A chapter omitted from edge per move due to unresolved edge still appears here with bounds.
-    bundle = bundles[0]
-    chapter = bundle['report']['chapters'][0]
-    chapter['score'].update(raw_empirical_score=None, conditional_bounds=[0.6, 0.7])
-    for entry in bundle['vulnerabilities']['overall']['effort']['chapters']:
-        if entry['id'] == chapter['id']:
-            entry['edge_pp'] = None
-            entry['edge_per_decision_pp'] = None
-    rendered = '\n'.join(effort_section(bundle, bundle_refs(bundle), top=10))
-    edge_part, depth_part = rendered.split('**Chapters by delta per prepared depth**', 1)
-    assert chapter['name'] not in edge_part
-    assert chapter['name'] in depth_part and '(bounds)' in depth_part
+    assert '**Chapters by delta per prepared depth**' not in effort_block
+    assert '**Lines to consider pruning**' not in effort_block

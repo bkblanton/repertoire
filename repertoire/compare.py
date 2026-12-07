@@ -497,7 +497,7 @@ class Comparison:
             equivalent_gap_reach_bounds=result['gap_coverage'].get('equivalent_gap_reach_bounds'),
             largest_gap_reach=result['gap_coverage']['largest_gap_reach'],
             effective_replies=result['predictability']['effective_replies'],
-            sparse_mass=sum(r['reach'] for r in result['stopping_outcomes'] if r.get('sparse')),
+            sparse_mass=float(value[4]),
             opponent_rating=rating,
             gaps=gaps,
         )
