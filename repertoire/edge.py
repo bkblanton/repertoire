@@ -60,12 +60,15 @@ def ledger(
     vulnerability rows (position|move)."""
     starting = {k: start_score(k, evidence, color) for k, w in starts.items() if w}
     reached = [k for k, r in reach.items() if r > 0]
-    if any(s is None for s in starting.values()) or any(values[k][UNKNOWN] != 0 for k in reached):
+    if any(s is None for s in starting.values()):
         return dict(status=Status.UNRESOLVED_EVIDENCE)
     baseline = sum(starts[k] * float(s) for k, s in starting.items() if s is not None)
-    total = sum(starts[k] * float(values[k][KNOWN]) for k in starting) - baseline
+    total_lo = sum(starts[k] * float(values[k][KNOWN]) for k in starting) - baseline
+    unresolved_mass = sum(starts[k] * float(values[k][UNKNOWN]) for k in starting)
+    total_hi = total_lo + unresolved_mass
     decisions: dict[str, float] = {}
     finished = 0.0
+    unresolved_lo, unresolved_hi = 0.0, 0.0
     # Probability arriving at each position with the database score of the move row (or start) it came by.
     inflow: defaultdict[Position, list[tuple[float, float, Position | None, str | None]]] = defaultdict(list)
     for k, s in starting.items():
@@ -74,20 +77,36 @@ def ledger(
         node, r = model[k], reach[k]
         if node.mode == 'own':
             reference = score(position_counts(arrivals, evidence, position_of(k)) or [0, 0, 0], color)
+            if reference is None:
+                return dict(status=Status.UNRESOLVED_EVIDENCE)
             for b, (p, _) in zip(node.branches, sampled[k]):
-                if p <= 0 or reference is None:
+                if p <= 0:
                     continue
                 if b.target is None:
                     # A move into a third occurrence of a position: a draw by repetition.
                     finished += r * p * (cast(float, b.fixed_score) - reference)
                     continue
                 target = model.get(b.target)
-                if target is not None and target.mode == 'opponent' and position_of(b.target) in evidence:
-                    move = score(counts(evidence[position_of(b.target)]), color)
-                    decisions[f'{k}|{b.move}'] = 100 * r * p * (float(move) - reference) if move is not None else 0.0
+                if target is not None and target.mode == 'opponent':
+                    pos = position_of(b.target)
+                    move = score(counts(evidence[pos]), color) if pos in evidence else None
+                    if move is not None:
+                        decisions[f'{k}|{b.move}'] = 100 * r * p * (float(move) - reference)
+                    else:
+                        # No reply distribution for the resulting opponent node: its value lies in [0, 1].
+                        unresolved_lo += r * p * (0.0 - reference)
+                        unresolved_hi += r * p * (1.0 - reference)
                 else:
-                    finished += r * p * (float(values[b.target][KNOWN]) - reference)
+                    tv = values[b.target]
+                    if tv[UNKNOWN] != 0:
+                        unresolved_lo += r * p * (float(tv[KNOWN]) - reference)
+                        unresolved_hi += r * p * (float(tv[KNOWN] + tv[UNKNOWN]) - reference)
+                    else:
+                        finished += r * p * (float(tv[KNOWN]) - reference)
         elif node.mode == 'opponent':
+            pos = position_of(k)
+            if pos not in evidence or score(counts(evidence[pos]), color) is None:
+                continue
             for b, (p, s) in zip(node.branches, sampled[k]):
                 if p <= 0:
                     continue
@@ -103,7 +122,7 @@ def ledger(
         if node.mode == 'own':
             pooled = score(position_counts(arrivals, evidence, position_of(u)) or [0, 0, 0], color)
             if pooled is None:
-                continue
+                return dict(status=Status.UNRESOLVED_EVIDENCE)
             effect = sum(w * (pooled - s) for w, s, _, _ in arriving)
             move_orders += effect
             if abs(effect) > 1e-15:
@@ -117,15 +136,24 @@ def ledger(
                     )
                 )
         elif node.mode == 'stop':
-            term = sum(w * (float(values[u][KNOWN]) - s) for w, s, _, _ in arriving)
-            if node.branches[0].fixed_score is None:
-                leaves += term
+            uv = values[u]
+            if uv[UNKNOWN] != 0:
+                unresolved_lo += sum(w * (float(uv[KNOWN]) - s) for w, s, _, _ in arriving)
+                unresolved_hi += sum(w * (float(uv[KNOWN] + uv[UNKNOWN]) - s) for w, s, _, _ in arriving)
             else:
-                finished += term
+                term = sum(w * (float(uv[KNOWN]) - s) for w, s, _, _ in arriving)
+                if node.branches[0].fixed_score is None:
+                    leaves += term
+                else:
+                    finished += term
+    resolved = unresolved_mass == 0
     result: JsonObject = dict(
-        status=Status.RESOLVED,
+        status=Status.RESOLVED if resolved else Status.UNRESOLVED_EVIDENCE,
         baseline_score=baseline,
-        delta_pp=100 * total,
+        delta_pp=100 * total_lo if resolved else None,
+        delta_bounds_pp=[100 * total_lo, 100 * total_hi],
+        unresolved_mass=float(unresolved_mass),
+        unresolved_bounds_pp=None if resolved else [100 * unresolved_lo, 100 * unresolved_hi],
         decisions_pp=sum(decisions.values()),
         move_orders_pp=100 * move_orders,
         theory_leaves_pp=100 * leaves,
@@ -134,7 +162,10 @@ def ledger(
         transpositions=sorted(transpositions, key=lambda t: (-abs(t['effect_pp']), t['position'])),
     )
     parts = sum(result[k] for k in ('decisions_pp', 'move_orders_pp', 'theory_leaves_pp', 'finished_games_pp'))
-    if not np.isclose(parts, result['delta_pp'], atol=TOLERANCE, rtol=0):
+    if not (
+        np.isclose(parts + 100 * unresolved_lo, result['delta_bounds_pp'][0], atol=TOLERANCE, rtol=0)
+        and np.isclose(parts + 100 * unresolved_hi, result['delta_bounds_pp'][1], atol=TOLERANCE, rtol=0)
+    ):
         raise AssertionError('Edge ledger does not reproduce the delta')
     return result
 
@@ -165,7 +196,7 @@ def move_number(label: str) -> int:
 
 def summarize(result: JsonObject, rows: Iterable[JsonObject], top: int = 10) -> JsonObject:
     """Attach each own move's edge to its vulnerability row and add the groupings the reports show."""
-    if result.get('status') != Status.RESOLVED:
+    if 'decisions' not in result:
         return result
     decisions = result.pop('decisions')
     own = [r for r in rows if r['kind'] == 'own']

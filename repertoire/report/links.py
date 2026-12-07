@@ -76,6 +76,9 @@ class Chapters:
         self.boards: Mapping[Position, str] = boards or {}
         self.scope: str = 'overall'
         self.source_scopes: dict[str, JsonObject] = {s['id']: s for s in self.openings.get('source_scopes', [])}
+        self.chapter_main_openings: dict[str, str | None] = {
+            c['id']: (c.get('main_opening') or {}).get('id') for c in self.openings.get('chapters', [])
+        }
         self.opening_anchors: dict[str, str] = {
             r['id']: f'{self.color}-opening-{i}' for i, r in enumerate(self.openings.get('openings', []), 1)
         }
@@ -136,9 +139,9 @@ class Chapters:
         result.scope = scope or 'overall'
         return result
 
-    def opening_source(self, row: JsonObject) -> str:
+    def _opening_source_entry(self, row: JsonObject) -> JsonObject | None:
         if not self.openings:
-            return 'unavailable'
+            return None
 
         def canonical(position: object) -> str | None:
             return ' '.join(position.split()[:4]) if isinstance(position, str) else None
@@ -150,20 +153,21 @@ class Chapters:
             try:
                 position = child_position(parent, move)
             except ValueError:
-                return 'unavailable'
+                return None
             if position is None:
-                return 'unavailable'
+                return None
         named = self.openings.get('positions', {}).get(position, {}).get('exact_name')
         if named:
-            source = dict(id=named, share=1.0)
-        else:
-            scope = self.source_scopes.get(self.scope, {})
-            source = scope.get('entry_sources' if row.get('_opening_entry') else 'positions', {}).get(
-                parent if parent and move else position
-            )
-        if source is None:
-            return 'unavailable'
-        return self.opening_label(source)
+            return dict(id=named, share=1.0)
+        scope = self.source_scopes.get(self.scope, {})
+        source = scope.get('entry_sources' if row.get('_opening_entry') else 'positions', {}).get(
+            parent if parent and move else position
+        )
+        return cast(JsonObject | None, source)
+
+    def opening_source(self, row: JsonObject) -> str:
+        source = self._opening_source_entry(row)
+        return 'unavailable' if source is None else self.opening_label(source)
 
     def opening_label(self, source: JsonObject) -> str:
         """Opening link, with its arrival share only when other sources also contribute."""
@@ -176,14 +180,34 @@ class Chapters:
     def anchor(self, cid: str) -> str:
         return f'{self.color}-chapter-{self.entries[cid][0]}'
 
-    def label(self, cid: str, full: bool = False) -> str:
+    def label(self, cid: str, full: bool = False, *, code: bool = False) -> str:
         if cid not in self.entries:
             return escape(cid)
         index, chapter = self.entries[cid]
-        text = escape(chapter['name']) if full else f'{self.color[0].upper()}{index}'
+        prefix = f'{self.color[0].upper()}{index}'
+        if full:
+            text = f'{prefix}. {escape(chapter["name"])}' if code else escape(chapter['name'])
+        else:
+            text = prefix
         return f'[{text}](#{self.anchor(cid)})'
 
     def sources(self, row: JsonObject) -> SourceCell:
+        if self.scope != 'overall' and not row.get('_opening_entry'):
+            attribution = row.get('chapter_attribution') or {}
+            source_ids = attribution.get('source_ids', [])
+            trans_ids = attribution.get('transposition_ids', [])
+            context_ids = attribution.get('context_ids', [])
+            sole_self = source_ids == [self.scope] or (not source_ids and not trans_ids and context_ids == [self.scope])
+            chapter_text = '' if sole_self else self.chapter_sources(row)
+            source = self._opening_source_entry(row)
+            main_id = self.chapter_main_openings.get(self.scope)
+            if source is None:
+                opening_text = 'unavailable'
+            elif main_id and source.get('id') == main_id:
+                opening_text = ''
+            else:
+                opening_text = self.opening_label(source)
+            return SourceCell(chapter_text, opening_text)
         return SourceCell(self.chapter_sources(row), self.opening_source(row))
 
     def chapter_sources(self, row: JsonObject) -> str:

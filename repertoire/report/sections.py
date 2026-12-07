@@ -217,7 +217,7 @@ def character_section(scope: JsonObject | None, level: str = '###', anchor: str 
         f"**{number(p['effective_replies'], 1)} effective opponent replies**. "
         f"Reply data cover {percentage(p['recorded_reply_coverage'])} of reached opponent opportunities; "
         f"{percentage(p['sparse_recorded_opportunity_fraction'])} of recorded opportunities have sparse samples. "
-        f'{about("reuse")} · {about("effective-replies")}.',
+        f'{about("reuse", "Reuse")} · {about("effective-replies", "Effective replies")}.',
         '',
     ]
     text += table(
@@ -305,7 +305,15 @@ def edge_totals(ledger: JsonObject) -> list[str]:
     ):
         if abs(ledger[key]) > 1e-12:
             rows.append([label, weighted(ledger[key], signed=True)])
-    rows.append(['**Total: the delta**', '**' + weighted(ledger['delta_pp'], signed=True) + '**'])
+    if ledger.get('unresolved_bounds_pp') and ledger.get('unresolved_mass', 0) > 0:
+        rows.append(
+            [
+                f"Unresolved evidence ({percentage(ledger['unresolved_mass'])})",
+                bounded(None, ledger['unresolved_bounds_pp'], lambda v: weighted(v, signed=True)),
+            ]
+        )
+    total = bounded(ledger.get('delta_pp'), ledger.get('delta_bounds_pp'), lambda v: weighted(v, signed=True))
+    rows.append(['**Total: the delta**', '**' + total + '**'])
     return table(['Part', 'Edge'], rows)
 
 
@@ -316,7 +324,20 @@ def edge_sentence(ledger: JsonObject, shares: bool = True) -> str:
         f"{ledger['costing_count']:,} of your moves score below their position, costing "
         f"{weighted(-ledger['costs_pp'])} of the score in all."
     )
-    delta = ledger['delta_pp']
+    delta = ledger.get('delta_pp')
+    if delta is None:
+        bounds = ledger.get('delta_bounds_pp')
+        if not shares or not bounds or bounds[0] <= 0:
+            return costs
+        middle = sum(g['edge_pp'] for g in ledger['by_move_number'] if g['moves'] in ('2-3', '4-6'))
+        top_share = bounded(
+            None, sorted([ledger['top_decisions_pp'] / bounds[1], ledger['top_decisions_pp'] / bounds[0]])
+        )
+        mid_share = bounded(None, sorted([middle / bounds[1], middle / bounds[0]]))
+        return (
+            f"Your top {ledger['top_decisions']} moves earn {top_share} of the "
+            f'edge, and your moves 2 to 6 earn {mid_share}. {costs}'
+        )
     if not shares or delta <= 0:
         return costs
     middle = sum(g['edge_pp'] for g in ledger['by_move_number'] if g['moves'] in ('2-3', '4-6'))
@@ -336,7 +357,7 @@ def edge_section(
 ) -> list[str]:
     """The delta split into parts that add up; `detailed` adds the move-number and transposition tables."""
     ledger = (scope or {}).get('edge') or {}
-    if ledger.get('status') != Status.RESOLVED:
+    if 'decisions_pp' not in ledger:
         return []
     scope = cast(JsonObject, scope)
     text = [
@@ -408,16 +429,27 @@ def effort_section(
         return []
     rows = {r['id']: r for r in scope.get('all_signed_rows', [])}
     color = refs.color
-    edge_resolved = (scope.get('edge') or {}).get('status') == Status.RESOLVED
-    edge_ref = f'[where your edge comes from](#{color}-edge)' if edge_resolved else 'where your edge comes from'
+    edge_available = 'decisions_pp' in (scope.get('edge') or {})
+    edge_ref = f'[where your edge comes from](#{color}-edge)' if edge_available else 'where your edge comes from'
     text = [
         *section(f'{level} Effort and value', anchor),
         f'What your preparation earns for the moves it takes to know. Edge is the same as in {edge_ref}. '
         f'{about("effort")}.',
         '',
     ]
-    chapters = [c for c in effort.get('chapters', []) if c.get('edge_pp') is not None and c['decisions']]
+    chapters = [
+        c
+        for c in effort.get('chapters', [])
+        if (c.get('edge_pp') is not None or c.get('edge_bounds_pp')) and c['decisions']
+    ]
     if chapters:
+
+        def sort_per_move(c: JsonObject) -> float:
+            if c.get('edge_per_decision_pp') is not None:
+                return float(c['edge_per_decision_pp'])
+            lo, hi = c['edge_per_decision_bounds_pp']
+            return 0.5 * (float(lo) + float(hi))
+
         text += [
             '**Chapters by edge per move**',
             '',
@@ -428,12 +460,16 @@ def effort_section(
                 ['Chapter', 'Moves', 'Edge', 'Per move'],
                 [
                     [
-                        refs.label(c['id'], True),
+                        refs.label(c['id'], True, code=True),
                         f"{c['decisions']:,}",
-                        weighted(c['edge_pp'], signed=True),
-                        weighted(c['edge_per_decision_pp'], signed=True),
+                        bounded(c.get('edge_pp'), c.get('edge_bounds_pp'), lambda v: weighted(v, signed=True)),
+                        bounded(
+                            c.get('edge_per_decision_pp'),
+                            c.get('edge_per_decision_bounds_pp'),
+                            lambda v: weighted(v, signed=True),
+                        ),
                     ]
-                    for c in sorted(chapters, key=lambda c: (-c['edge_per_decision_pp'], c['id']))
+                    for c in sorted(chapters, key=lambda c: (-sort_per_move(c), c['id']))
                 ],
             ),
         ]
@@ -475,11 +511,18 @@ def budget_change(row: JsonObject) -> str:
     return change + '<br>95%: ' + interval_cell(row.get('change_interval_pp'))
 
 
-def pp_per_move(value_pp: float | None) -> str:
+def budget_cost(value: float | None) -> str:
+    """Display a score cost as unsigned when positive (a loss) and negative when cutting saves score."""
+    if value is None:
+        return 'unavailable'
+    return weighted(value, signed=value < 0)
+
+
+def pp_per_move(value_pp: float | None, *, signed: bool = False) -> str:
     """Display a marginal score value or cost per memorized move in pp/move."""
     if value_pp is None:
         return ''
-    text = weighted(value_pp, signed=True)
+    text = weighted(value_pp, signed=signed or value_pp < 0)
     return text[:-1] + ' pp/move' if text.endswith('%') else text
 
 
@@ -571,8 +614,8 @@ def budget_section(
         text += [
             f'**Where preparation now ends at {budget_label(budget_val)}**',
             '',
-            f'{len(cuts):,} positions are cut, dropping {dropped:,} of your moves for '
-            + bounded(cost[0] if exact else None, cost, lambda v: weighted(v, signed=True))
+            f'{len(cuts):,} positions are cut, dropping {dropped:,} of your moves, costing '
+            + bounded(cost[0] if exact else None, cost, budget_cost)
             + ' of the overall score. Each row is a position games now leave preparation at, with how often they '
             'reach it in the trimmed repertoire. Its moves are those dropped below it, each counted under the first '
             'cut on its most common route, and its cost is the games arriving there times your score there minus the '
@@ -586,7 +629,7 @@ def budget_section(
                         refs.sources(c),
                         reach_cell(c['reach']),
                         f'{c["decisions_dropped"]:,}',
-                        bounded(c['cost_pp'], c['cost_bounds_pp'], lambda v: weighted(v, signed=True)),
+                        bounded(c['cost_pp'], c['cost_bounds_pp'], budget_cost),
                         bounded(
                             c.get('cost_per_move_pp'),
                             c.get('cost_per_move_bounds_pp') or [0.0, 0.0],
@@ -604,7 +647,8 @@ def budget_section(
         moved = len(pgn['moved'])
         notes.append(
             f'{moved:,} kept line{"s were" if moved != 1 else " was"} recorded only below a cut position; the trimmed '
-            'PGN places them under a move order that still reaches them.'
+            f'PGN places {"them" if moved != 1 else "it"} under a move order that still reaches '
+            f'{"them" if moved != 1 else "it"}.'
         )
     if pgn['chapters_left_out']:
         notes.append(
@@ -613,9 +657,11 @@ def budget_section(
             + '.'
         )
     if details['never_reached']:
+        never_reached = details['never_reached']
         notes.append(
-            f'{details["never_reached"]:,} recorded moves are never reached with the moves you play, such as '
-            'alternatives that lost and answers to replies with no games; they are left out at every budget.'
+            f'{never_reached:,} recorded {"moves are" if never_reached != 1 else "move is"} never reached with the '
+            'moves you play, such as alternatives that lost and answers to replies with no games; '
+            f'{"they are" if never_reached != 1 else "it is"} left out at every budget.'
         )
     notations = pgn.get('notations') or {}
     if notations.get('enabled'):
@@ -643,7 +689,7 @@ def budget_section(
                 ['Chapter', 'Moves kept', 'Share kept', 'New repertoire score', 'Overall impact'],
                 [
                     [
-                        refs.label(c['id'], True),
+                        refs.label(c['id'], True, code=True),
                         f'{c["kept"]:,} of {c["decisions"]:,}',
                         percentage(c['kept'] / c['decisions']),
                         _chapter_trimmed_score_cell(c),
@@ -771,8 +817,8 @@ def chapter_budget_section(
             f'**Where preparation now ends at {budget_label(budget_val)}**',
             '',
             f'{len(chapter_cuts):,} cut position{"s" if len(chapter_cuts) != 1 else ""} in this chapter, dropping '
-            f'{dropped:,} move{"s" if dropped != 1 else ""} for '
-            + bounded(cost[0] if exact else None, cost, lambda v: weighted(v, signed=True))
+            f'{dropped:,} move{"s" if dropped != 1 else ""}, costing '
+            + bounded(cost[0] if exact else None, cost, budget_cost)
             + ' of the overall score. Reach and overall cost are on the overall repertoire, matching the main report.',
             '',
             *table(
@@ -783,7 +829,7 @@ def chapter_budget_section(
                         refs.sources(c),
                         reach_cell(c['reach']),
                         f'{c["decisions_dropped"]:,}',
-                        bounded(c['cost_pp'], c['cost_bounds_pp'], lambda v: weighted(v, signed=True)),
+                        bounded(c['cost_pp'], c['cost_bounds_pp'], budget_cost),
                         bounded(
                             c.get('cost_per_move_pp'),
                             c.get('cost_per_move_bounds_pp') or [0.0, 0.0],
@@ -812,7 +858,11 @@ def transposing_cell(row: JsonObject, refs: Chapters) -> str:
     chapters = refs.chapter_sources({'chapter_attribution': {'source_ids': row['target_chapters']}})
     link = analysis_url(row['transposition_target'], f'{route} {token}', refs.color)
     loss = (row.get('engine') or {}).get('loss_pp')
-    engine = '' if loss is None else f'<br>engine loss {score_points(loss)}'
+    if loss is None:
+        engine = ''
+    else:
+        change = 0.0 if abs(loss) < 0.05 else -loss
+        engine = f'<br>engine {score_points(change, signed=True)}'
     return f'[{line(token)}]({link})<br>to {chapters}{engine}'
 
 
@@ -969,7 +1019,8 @@ def transpositions_section(
                     ['Flow', 'Overall reach', 'Share of source'],
                     [
                         [
-                            f"{refs.label(t['source_id'], True)} → {refs.label(t['destination_id'], True)}",
+                            f"{refs.label(t['source_id'], True, code=True)} → "
+                            f"{refs.label(t['destination_id'], True, code=True)}",
                             reach_cell(t['joint_probability']),
                             percentage(t['conditional_probability']),
                         ]
@@ -999,7 +1050,7 @@ def transpositions_section(
                         ['Destination', 'Conditional probability', 'Overall reach'],
                         [
                             [
-                                refs.label(t['destination_id'], True),
+                                refs.label(t['destination_id'], True, code=True),
                                 percentage(t['conditional_probability']),
                                 percentage(t['joint_probability']),
                             ]
@@ -1017,7 +1068,7 @@ def transpositions_section(
                         ['Source chapter', 'Overall reach', 'Share of source'],
                         [
                             [
-                                refs.label(t['source_id'], True),
+                                refs.label(t['source_id'], True, code=True),
                                 reach_cell(t['joint_probability']),
                                 percentage(t['conditional_probability']),
                             ]
@@ -1059,7 +1110,7 @@ def transpositions_section(
         'Where lines across your repertoire meet at the same position: cross-chapter flows, unprepared replies '
         'that can transpose back for a higher score, and study consistency checks.'
     )
-    if edge_ledger.get('status') == Status.RESOLVED and edge_ledger.get('transpositions'):
+    if 'decisions_pp' in edge_ledger and edge_ledger.get('transpositions'):
         intro += (
             ' For how differing move-order frequencies shift your database score, see '
             f'[where your edge comes from](#{edge_anchor}).'
@@ -1102,6 +1153,43 @@ def engine_exits_sentence(exits: JsonObject, bold: bool = False) -> str | None:
         f'Where preparation ends, the engine gives you {value} ({percentage(score)}) on average, against the '
         f"database's {percentage(exits['database_score'])} over the same games. {engine_coverage(exits)}"
     )
+
+
+def hygiene_sentence(bundle: Bundle) -> str | None:
+    """Concise action-item counts for the summary page, linking directly to the full report."""
+    color = bundle['report']['color']
+    parts: list[str] = []
+    if engine_resolved(bundle):
+        notations = scope_by_id(bundle.get('engine')).get('overall', {}).get('notations') or {}
+        n_notations = len(notations.get('items') or [])
+        if n_notations:
+            parts.append(
+                f'[{n_notations:,} move {"notation" if n_notations == 1 else "notations"} to update](#{color}-engine)'
+            )
+        moves = (bundle.get('vulnerabilities') or {}).get('overall', {}).get('all_signed_rows', [])
+        n_unpunished = sum(
+            1
+            for r in non_sparse_rows(moves)
+            if r['kind'] == 'opponent'
+            and not r['prepared']
+            and (r.get('engine') or {}).get('judgement')
+            and r.get('move_score') is not None
+        )
+        if n_unpunished:
+            parts.append(
+                f'[{n_unpunished:,} unpunished opponent '
+                f'{"mistake" if n_unpunished == 1 else "mistakes"}](#{color}-engine)'
+            )
+    trans = (bundle.get('vulnerabilities') or {}).get('overall', {}).get('transpositions') or {}
+    n_warnings = len(trans.get('comment_warnings') or []) + len(trans.get('redundant_lines') or [])
+    if n_warnings:
+        parts.append(
+            f'[{n_warnings:,} study consistency {"warning" if n_warnings == 1 else "warnings"}]'
+            f'(#{color}-transpositions-issues)'
+        )
+    if not parts:
+        return None
+    return '**Action items:** ' + ' · '.join(parts) + '.'
 
 
 def engine_sentence(bundle: Bundle) -> str | None:
@@ -1617,6 +1705,7 @@ def alternatives_section(
     anchor: str | None = None,
     chapter: str | None = None,
     detailed: bool = True,
+    min_reach: float = 0.0,
 ) -> list[str]:
     """Boards where chapters compete: every alternative's score there and which one the repertoire plays, then
     each unplayed move line by line. `chapter` keeps the boards where that chapter's move competes; without
@@ -1628,6 +1717,8 @@ def alternatives_section(
     sections: list[str] = []
     for index, alternative in enumerate(report.get('alternatives', []), 1):
         if chapter is not None and not any(chapter in o['chapters'] for o in alternative['options']):
+            continue
+        if min_reach and (alternative.get('reach') or 0.0) < min_reach:
             continue
         played = next(o for o in alternative['options'] if o['move'] == alternative['selected'])
         board = alternative['path']
@@ -1731,10 +1822,19 @@ def load_comparisons(bundles: Sequence[Bundle]) -> list[JsonObject]:
     return result
 
 
-def comparisons_section(bundles: Sequence[Bundle], level: str = '##', anchor: str = 'comparisons') -> list[str]:
+def comparisons_section(
+    bundles: Sequence[Bundle],
+    level: str = '###',
+    anchor: str | None = None,
+    show_color: bool | None = None,
+) -> list[str]:
     """One row per saved comparison: its verdict and what the improving choice would change."""
     from .comparison import headline, verdict
 
+    if show_color is None:
+        show_color = len(bundles) > 1
+    if anchor is None:
+        anchor = f'{bundles[0]["report"]["color"]}-comparisons' if len(bundles) == 1 else 'comparisons'
     rows: list[list[str]] = []
     for data in load_comparisons(bundles):
         scenarios = data['scenarios']
@@ -1746,7 +1846,7 @@ def comparisons_section(bundles: Sequence[Bundle], level: str = '##', anchor: st
         rows.append(
             [
                 f"[{escape(data['title'])}](@comparisons/{data['name']})",
-                data['color'].title(),
+                *([data['color'].title()] if show_color else []),
                 status,
                 headline(scenarios['improving']['score'], scenarios['current']['score']),
                 headline(scenarios['all']['score'], scenarios['current']['score']),
@@ -1754,12 +1854,13 @@ def comparisons_section(bundles: Sequence[Bundle], level: str = '##', anchor: st
         )
     if not rows:
         return []
+    headers = ['Comparison', *(['Color'] if show_color else []), 'Verdict', 'Improving only', 'All alternatives']
     return [
         *section(f'{level} Comparisons', anchor),
         'Candidate studies compared with your repertoire, alternative by alternative. Changes are to the '
         'whole color: adopting only the improving alternatives, or every alternative.',
         '',
-        *table(['Comparison', 'Color', 'Verdict', 'Improving only', 'All alternatives'], rows),
+        *table(headers, rows),
     ]
 
 
@@ -2259,6 +2360,49 @@ def chapter_main_opening_line(bundle: Bundle, cid: str, refs: Chapters) -> str |
     return f'{label}{detail}{pos_text}'
 
 
+def _dedupe_forced_openings(rows: Sequence[JsonObject], color: str) -> tuple[list[JsonObject], int]:
+    """Omit 1-ply predecessor opening rows when every game entering them makes a single forced own move
+    into a more specific reached opening with identical reach and repertoire score."""
+    turn = color[0]
+    entry_sets = {r['id']: {e['position'] for e in r.get('entries') or ()} for r in rows}
+    suppressed: set[str] = set()
+
+    def bounds_of(row: JsonObject) -> list[float] | None:
+        bounds = row.get('repertoire_score_bounds')
+        if bounds is not None:
+            return cast('list[float]', bounds)
+        val = row.get('repertoire_score')
+        return [float(val), float(val)] if val is not None else None
+
+    for row in rows:
+        entries = entry_sets[row['id']]
+        if not entries or not all(pos.split()[1] == turn for pos in entries):
+            continue
+        r_bounds = bounds_of(row)
+        r_depth = row.get('expected_prepared_moves')
+        if r_bounds is None or r_depth is None:
+            continue
+        child_sets = [set(children(pos).values()) for pos in entries]
+        for other in rows:
+            if other['id'] == row['id']:
+                continue
+            if abs(other['reach'] - row['reach']) > 1e-9:
+                continue
+            o_bounds = bounds_of(other)
+            o_depth = other.get('expected_prepared_moves')
+            if o_bounds is None or o_depth is None:
+                continue
+            if abs((r_depth - o_depth) - 1.0) > 1e-9:
+                continue
+            if any(abs(a - b) > 1e-9 for a, b in zip(r_bounds, o_bounds)):
+                continue
+            other_entries = entry_sets[other['id']]
+            if other_entries and all(cs & other_entries for cs in child_sets):
+                suppressed.add(row['id'])
+                break
+    return [r for r in rows if r['id'] not in suppressed], len(suppressed)
+
+
 def openings_section(bundle: Bundle, refs: Chapters) -> list[str]:
     """Opening table for the full report; per-opening evidence lives on its own page."""
     data = bundle.get('openings')
@@ -2275,20 +2419,26 @@ def openings_section(bundle: Bundle, refs: Chapters) -> list[str]:
     ]
     if not rows:
         return text + ['No cached opening names are reachable in this repertoire.', '']
-    text += opening_table(rows[:20], refs, anchors)
+    visible, omitted = _dedupe_forced_openings(rows, color)
+    text += opening_table(visible[:20], refs, anchors)
     coverage = data['coverage']
+    omitted_note = (
+        f' ({omitted} 1-ply predecessor {"name" if omitted == 1 else "names"} before a forced move omitted here)'
+        if omitted
+        else ''
+    )
     text += [
-        f"{len(rows)} openings and variations are reached; "
+        f"{len(rows)} openings and variations are reached{omitted_note}; "
         f"{coverage['named_repertoire_positions']:,} repertoire positions have an exact opening name. "
         f"{percentage(coverage['ever_classified_probability'])} of games reach a named opening.",
         '',
     ]
-    if len(rows) > 20:
+    if len(visible) > 20:
         text += [
             '<details>',
-            f'<summary>Remaining {len(rows) - 20} openings</summary>',
+            f'<summary>Remaining {len(visible) - 20} openings</summary>',
             '',
-            *opening_table(rows[20:], refs, anchors),
+            *opening_table(visible[20:], refs, anchors),
             '</details>',
             '',
         ]

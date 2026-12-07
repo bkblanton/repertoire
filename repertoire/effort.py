@@ -76,10 +76,16 @@ def chapter_effort(chapter: JsonObject, own_rows: Iterable[JsonObject]) -> JsonO
     ledger = chapter.get('edge') or {}
     decisions = sum(chapter['id'] in (r.get('chapter_attribution') or {}).get('source_ids', []) for r in own_rows)
     probability, delta = chapter.get('entry_probability'), ledger.get('delta_pp')
+    delta_bounds = ledger.get('delta_bounds_pp')
     edge = None if probability is None or delta is None else probability * delta
+    edge_bounds = None if probability is None or not delta_bounds else [probability * float(b) for b in delta_bounds]
     return dict(
         id=chapter['id'],
         decisions=decisions,
         edge_pp=edge,
+        edge_bounds_pp=edge_bounds,
         edge_per_decision_pp=None if edge is None or not decisions else edge / decisions,
+        edge_per_decision_bounds_pp=(
+            None if edge_bounds is None or not decisions else [b / decisions for b in edge_bounds]
+        ),
     )

@@ -140,3 +140,84 @@ def test_effort_ranks_rare_moves_and_chapter_decisions(scored):
     for chapter in saved['chapters']:
         recorded = [r for r in rows.values() if chapter['id'] in r['chapter_attribution']['source_ids']]
         assert counts[chapter['id']] == len(recorded) > 0
+
+
+def test_edge_ledger_bounds_with_unresolved_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(httpx.Client, 'request', lambda *a, **k: pytest.fail('no network'))
+    pgn = tmp_path / 'white.pgn'
+    pgn.write_text(PGN, encoding='utf-8')
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    graph = parse(pgn)
+    for k, node in graph.nodes.items():
+        cache_row(cache, k, table_for(k, node.edges))
+    # Leave the deeper 3. Bc4 opponent node unresolved (0 games) so both overall and chapter scopes have
+    # resolved entry baselines with an unresolved tail.
+    cache_row(cache, position('e4 d5'), data(70, 0, 30))
+    cache_row(cache, position('e4 e5 Nf3 Nc6 Bc4'), data(0, 0, 0))
+    args = SimpleNamespace(
+        config=None,
+        pgn=str(pgn),
+        color='white',
+        output=str(tmp_path / 'white'),
+        command='run',
+        cache=str(cache),
+        offline=True,
+        refresh=False,
+        prior=[0.5] * 3,
+        sparse_threshold=30,
+        tolerance=1,
+    )
+    score.analyze(args)
+    path = tmp_path / 'white.json'
+    saved = json.loads(path.read_text())
+    result = analyze(path, cache)
+    ledger = result['overall']['edge']
+    assert ledger['status'] == 'unresolved_evidence'
+    assert ledger['delta_pp'] is None
+    assert ledger['unresolved_mass'] > 0
+    assert ledger['unresolved_bounds_pp'] is not None
+    parts = ledger['decisions_pp'] + ledger['move_orders_pp'] + ledger['theory_leaves_pp'] + ledger['finished_games_pp']
+    lo, hi = ledger['delta_bounds_pp']
+    ulo, uhi = ledger['unresolved_bounds_pp']
+    assert parts + ulo == pytest.approx(lo, abs=1e-9)
+    assert parts + uhi == pytest.approx(hi, abs=1e-9)
+    assert (hi - lo) == pytest.approx(100 * ledger['unresolved_mass'], abs=1e-9)
+    base = saved['starting_position_reference']['owner_score']
+    assert lo == pytest.approx(100 * (saved['overall']['resolved_contribution'] - base), abs=1e-9)
+    assert hi == pytest.approx(
+        100 * (saved['overall']['resolved_contribution'] + saved['overall']['unresolved_mass'] - base), abs=1e-9
+    )
+    # Chapter effort still carries bounded edge for chapters with unresolved tail.
+    chapter_eff = {c['id']: c for c in result['overall']['effort']['chapters']}
+    open_cid = saved['chapters'][0]['id']
+    assert chapter_eff[open_cid]['edge_pp'] is None
+    assert chapter_eff[open_cid]['edge_bounds_pp'] is not None
+    assert chapter_eff[open_cid]['edge_per_decision_bounds_pp'] is not None
+
+
+def test_report_formatting_and_polish_helpers():
+    from repertoire.report.format import headline_delta, opponent_rating, rating_difference
+    from repertoire.report.sections import budget_cost, pp_per_move
+
+    # Tight bounds whose endpoints round to the same percentage keep their cp translation.
+    assert headline_delta(None, 0.50, [0.5670, 0.5672]) == '+6.7% (+73 cp)'
+    assert headline_delta(None, 0.519, [0.5858, 0.58595]) == '+6.7% (+73 to +74 cp)'
+    # Wide bounds omit cp.
+    assert headline_delta(None, 0.50, [0.55, 0.60]) == '+5.0% to +10.0% (bounds)'
+    # Coverage that rounds to 100.0% is omitted; 99.9% is kept.
+    assert opponent_rating({'mean': 1800, 'known_coverage': 0.9997}) == '1,800'
+    assert opponent_rating({'mean': 1800, 'known_coverage': 0.9994}) == '1,800 (99.9% rated)'
+    assert (
+        rating_difference({'difference_vs_parent': 12, 'comparison_coverage': 0.9998, 'parent_known_coverage': 0.9999})
+        == '+12'
+    )
+    assert (
+        rating_difference({'difference_vs_parent': 12, 'comparison_coverage': 0.95, 'parent_known_coverage': 0.9999})
+        == '+12 (95.0% compared)'
+    )
+    # Positive budget cost is unsigned; negative cost (a score gain from cutting) keeps a minus sign.
+    assert budget_cost(0.78) == '0.78%'
+    assert budget_cost(-0.12) == '-0.12%'
+    assert pp_per_move(0.0024) == '0.0024 pp/move'
+    assert pp_per_move(-0.0024) == '-0.0024 pp/move'

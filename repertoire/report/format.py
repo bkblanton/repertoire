@@ -207,9 +207,15 @@ def delta_points(after: float | None, before: float | None, *, drag: bool = Fals
 def headline_delta(after: float | None, before: float | None, bounds: Sequence[float] | None = None) -> str:
     """Headline deltas alone keep a centipawn-scale translation; other tables show percentages only.
 
-    A partly unresolved score (`after` None, with its conditional `bounds`) shows the delta's bounds instead."""
+    A partly unresolved score (`after` None, with its conditional `bounds`) shows the delta's bounds instead,
+    keeping the cp translation when the percentage delta itself is tight."""
     if after is None and bounds and before is not None:
-        return bounded_delta_points(after, before, bounds)
+        text = bounded_delta_points(after, before, bounds)
+        if '(bounds)' not in text:
+            cps = [centipawn_delta(b, before) for b in bounds]
+            if all(c is not None for c in cps):
+                return f'{text} ({span(cps, lambda v: number(v, 0, signed=True))} cp)'
+        return text
     value = centipawn_delta(after, before)
     return delta_points(after, before) + ('' if value is None else f' ({number(value, 0, signed=True)} cp)')
 
@@ -377,7 +383,7 @@ def opponent_rating(context: JsonObject | None) -> str:
             return 'n/a (no preceding opponent move)'
         return 'unavailable'
     result = f"{context['mean']:,.0f}"
-    if context['known_coverage'] < 1 - 1e-9:
+    if context['known_coverage'] < 0.9995:
         result += f" ({100 * context['known_coverage']:.1f}% rated)"
     return result
 
@@ -391,9 +397,9 @@ def rating_difference(context: JsonObject | None) -> str:
         return 'unavailable'
     result = f"{context['difference_vs_parent']:+,.0f}"
     notes = []
-    if context.get('comparison_coverage', 1.0) < 1 - 1e-9:
+    if context.get('comparison_coverage', 1.0) < 0.9995:
         notes.append(f"{100 * context['comparison_coverage']:.1f}% compared")
-    if context.get('parent_known_coverage', 1.0) < 1 - 1e-9:
+    if context.get('parent_known_coverage', 1.0) < 0.9995:
         notes.append(f"parent {100 * context['parent_known_coverage']:.1f}% rated")
     return result + (' (' + '; '.join(notes) + ')' if notes else '')
 

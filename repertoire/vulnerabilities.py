@@ -297,12 +297,20 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
                 scope['all_signed_rows'],
             )
             difference = chapter.get('entry_baseline', {}).get('difference_pp')
+            entry_base = chapter.get('entry_baseline', {}).get('raw_score')
             if (
                 scope['edge'].get('status') == Status.RESOLVED
                 and difference is not None
                 and not np.isclose(scope['edge']['delta_pp'], difference, atol=edge.TOLERANCE, rtol=0)
             ):
                 raise AssertionError('Chapter edge ledger does not reproduce the entry-baseline delta')
+            if 'delta_bounds_pp' in scope['edge'] and entry_base is not None:
+                lo = 100 * (chapter['score']['resolved_contribution'] - entry_base)
+                hi = 100 * (
+                    chapter['score']['resolved_contribution'] + chapter['score']['unresolved_mass'] - entry_base
+                )
+                if not np.allclose(scope['edge']['delta_bounds_pp'], [lo, hi], atol=edge.TOLERANCE, rtol=0):
+                    raise AssertionError('Chapter edge ledger bounds do not reproduce the entry-baseline delta')
         else:
             scope = dict(rankings={'opponent': [], 'own': []}, all_signed_rows=[], unresolved_rows=[], evaluated_rows=0)
         chapters.append(
@@ -371,6 +379,11 @@ def analyze(path: str | Path, cache: str | Path = DEFAULT_CACHE) -> JsonObject:
         )
     ):
         raise AssertionError('Edge ledger does not reproduce the overall delta')
+    if 'delta_bounds_pp' in overall_scope['edge'] and baseline is not None:
+        lo = 100 * (saved['overall']['resolved_contribution'] - baseline)
+        hi = 100 * (saved['overall']['resolved_contribution'] + saved['overall']['unresolved_mass'] - baseline)
+        if not np.allclose(overall_scope['edge']['delta_bounds_pp'], [lo, hi], atol=edge.TOLERANCE, rtol=0):
+            raise AssertionError('Edge ledger bounds do not reproduce the overall delta')
     result: JsonObject = dict(
         color=saved['color'],
         overall_score=total_score,

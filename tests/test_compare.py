@@ -277,11 +277,13 @@ def test_saved_comparisons_rerun_and_appear_in_the_summary(tmp_path, monkeypatch
     generate([path])
     summary = (tmp_path / 'reports' / 'summary.md').read_text(encoding='utf-8')
     full = (tmp_path / 'reports' / 'report.md').read_text(encoding='utf-8')
-    assert '## Comparisons' in summary and '[French ideas](comparisons/french.md)' in summary
-    assert '[Comparisons](#summary-comparisons)' in summary and '<a id="summary-comparisons"></a>' in summary
-    assert '## Comparisons' in full and '[French ideas](comparisons/french.md)' in full
-    assert '- [Comparisons](#comparisons)' in full and '<a id="comparisons"></a>' in full
-    assert full.index('## White repertoire') < full.index('## Comparisons') < full.index('## Correlations')
+    assert '### Comparisons' in summary and '[French ideas](comparisons/french.md)' in summary
+    assert '<a id="white-summary-comparisons"></a>' in summary
+    assert '| Comparison | Verdict | Improving only | All alternatives |' in summary
+    assert '### Comparisons' in full and '[French ideas](comparisons/french.md)' in full
+    assert '    - [Comparisons](#white-comparisons)' in full and '<a id="white-comparisons"></a>' in full
+    assert '| Comparison | Verdict | Improving only | All alternatives |' in full
+    assert full.index('## White repertoire') < full.index('### Comparisons') < full.index('## Correlations')
     # A comparison made from an older score is marked out of date rather than shown as current.
     data = json.loads(path.read_text())
     data['manifest']['created_at'] = 'changed'

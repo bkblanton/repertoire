@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from typing import Any
 
+from ..preparation import line_text
 from ..schema import JsonObject
 from .bundle import Bundle, scope_by_id
 from .definitions import methods
@@ -48,6 +49,7 @@ from .sections import (
     entry_routes_section,
     exits_section,
     gap_section,
+    hygiene_sentence,
     openings_section,
     overview,
     overview_notes,
@@ -307,7 +309,7 @@ def chapter_page(
     coverage = [
         f'{label} {percentage(context["known_coverage"])} rated'
         for label, context in (('scored games', evidence), ('entry', entry))
-        if context.get('known_coverage') is not None and context['known_coverage'] < 1 - 1e-9
+        if context.get('known_coverage') is not None and context['known_coverage'] < 0.9995
     ]
     facts.append(
         f"**Opponents:** average rating {opponent_rating(ratings.get('score_evidence'))} in the scored games, "
@@ -336,9 +338,14 @@ def chapter_page(
     text += ['On this page: ' + ' · '.join(f'[{title}](#{anchor}-{key})' for key, title in contents), '']
     text += entry_routes_section(chapter, preparation.get(cid), refs, anchor=f'{anchor}-starts')
     text += alternatives
+    edge_fallback = (
+        'Edge ledger unavailable because this chapter has unresolved entry baseline evidence.'
+        if vulnerabilities.get(cid)
+        else 'Edge ledger pending.'
+    )
     text += edge_section(
         vulnerabilities.get(cid), refs, chapter_top, level='##', anchor=f'{anchor}-edge', detailed=False
-    ) or section('## Where your edge comes from', f'{anchor}-edge') + ['Edge ledger pending.', '']
+    ) or section('## Where your edge comes from', f'{anchor}-edge') + [edge_fallback, '']
     text += exits_section(char, refs, max(chapter_top, 10), level='##', anchor=f'{anchor}-exits')
     text += common_positions_for_scope(
         char or {'id': cid}, refs, position_top, level='##', anchor=f'{anchor}-common-positions'
@@ -426,6 +433,7 @@ def full_report(
             *chapter_table(r, refs, engine=scope_by_id(b.get('engine')) if engine_resolved(b) else None),
         ]
         text += alternatives_section(r, refs)
+        text += comparisons_section([b], level='###', anchor=f'{color}-comparisons')
         text += edge_section(b.get('vulnerabilities', {}).get('overall'), refs, top, anchor=f'{color}-edge')
         text += exits_section(characters.get('overall'), refs, top, anchor=f'{color}-exits')
         text += common_positions_section([b], position_top)
@@ -483,7 +491,7 @@ def full_report(
             ],
             [
                 [
-                    linked_line(' '.join(e['representative_path_san']), e.get('position'), refs.color),
+                    linked_line(line_text(e['representative_path_san']), e.get('position'), refs.color),
                     refs.sources(e),
                     weighted(100 * e['uncertainty_priority']),
                     count(e['sample_count']),
@@ -504,6 +512,7 @@ def full_report(
         vulnerabilities = scope_by_id(b.get('vulnerabilities'), 'chapters')
         engine_scopes = scope_by_id(b.get('engine')) if engine_resolved(b) else None
         neighbors = [c['id'] for c in r['chapters']]
+        chapter_position_top = min(position_top, 10)
         for chapter in r['chapters']:
             pages[f'chapters/{refs.page(chapter["id"])}'] = chapter_page(
                 b,
@@ -511,7 +520,7 @@ def full_report(
                 refs,
                 warnings,
                 chapter_top,
-                position_top,
+                chapter_position_top,
                 characters=characters,
                 preparation=preparation,
                 vulnerabilities=vulnerabilities,
@@ -521,7 +530,6 @@ def full_report(
             )
         if b.get('openings') is not None:
             pages[f'openings/{color}.md'] = opening_details_page(b, refs, warnings)
-    text += comparisons_section(bundles)
     text += section('## Correlations', 'correlations')
     text += [
         'Two associations across the whole repertoire. Both main analyses are reach-weighted: each selected move or '
@@ -543,14 +551,11 @@ def summary_report(bundles: Sequence[Bundle], *, has_changes: bool = False) -> s
     snapshot = snapshot_notes(bundles)
     warnings = [row for row in snapshot if row.startswith('**')]
     metadata = [row for row in snapshot if row and not row.startswith('**')]
-    comparisons = comparisons_section(bundles, anchor='summary-comparisons')
     links = ['[Full report](@report)']
     if has_changes:
         links.append('[Changes](@changes)')
     if len(bundles) > 1:
         links.extend(f"[{b['report']['color'].title()}](#summary-{b['report']['color']})" for b in bundles)
-    if comparisons:
-        links.append('[Comparisons](#summary-comparisons)')
     links.append('[Definitions](#methods)')
     text = [
         '# Repertoire summary',
@@ -594,11 +599,17 @@ def summary_report(bundles: Sequence[Bundle], *, has_changes: bool = False) -> s
         trimmed = budget_sentence(b)
         if trimmed:
             text += [trimmed, '']
+        hygiene = hygiene_sentence(b)
+        if hygiene:
+            text += [hygiene, '']
         text += exits_section(char, refs, 5)
         text += [f'[More exit points](#{color}-exits) · [All positions and gaps](#{color}-common-positions)', '']
-        competing = alternatives_section(r, refs, level='###', anchor=f'{color}-summary-alternatives', detailed=False)
+        competing = alternatives_section(
+            r, refs, level='###', anchor=f'{color}-summary-alternatives', detailed=False, min_reach=0.0005
+        )
         if competing:
             text += competing
+        text += comparisons_section([b], level='###', anchor=f'{color}-summary-comparisons')
         order_note = (
             f' Chapters are ordered by opening line and group reach rather than study order '
             f'({about("chapter-order", "Chapter order")}).'
@@ -614,7 +625,6 @@ def summary_report(bundles: Sequence[Bundle], *, has_changes: bool = False) -> s
             '',
             *chapter_table(r, refs, detailed=False),
         ]
-    text += comparisons
     if metadata:
         text += [item for description in metadata for item in (description, '')]
     text += [
