@@ -159,9 +159,7 @@ def test_prepared_transpositions_hubs_and_report_placement(tmp_path, monkeypatch
     summary = (tmp_path / 'summary.md').read_text(encoding='utf-8')
     c2_page = (tmp_path / 'chapters' / 'W3.md').read_text(encoding='utf-8')
     assert full.index('### Engine view') < full.index('### Transpositions') < full.index('### Effort and value')
-    assert (
-        c2_page.index('## Engine view') < c2_page.index('## Transpositions') < c2_page.index('## Move budget')
-    )
+    assert c2_page.index('## Engine view') < c2_page.index('## Transpositions') < c2_page.index('## Move budget')
     assert '#### Transposition hubs' not in full
     assert '#### Cross-chapter transpositions' in full
     assert '#### Prepared transpositions' not in full

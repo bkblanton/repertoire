@@ -207,9 +207,7 @@ def gap_section(
     return text
 
 
-def character_section(
-    scope: JsonObject | None, level: str = '###', anchor: str | None = None
-) -> list[str]:
+def character_section(scope: JsonObject | None, level: str = '###', anchor: str | None = None) -> list[str]:
     if not scope or 'reuse' not in scope:
         return []
     reuse, p = scope['reuse'], scope['predictability']
