@@ -383,8 +383,10 @@ def _config_and_evidence_section(item: JsonObject) -> list[str]:
         elif key == 'sparse_threshold':
             bullets.append(f"**Sparse threshold:** {change['old']} → {change['new']} games.")
 
-    # Budget summary when move budget itself did not change, but trimmed moves or trimmed score changed.
-    if not any(c['key'] == 'move_budget' for c in item.get('config', [])):
+    # Budget summary when move budget itself did not change, trimmed moves did not swap,
+    # and kept move count or trimmed score changed.
+    trimmed_has_changes = bool((item.get('trimmed') or {}).get('has_changes'))
+    if not any(c['key'] == 'move_budget' for c in item.get('config', [])) and not trimmed_has_changes:
         old_bud = item['overall']['before'].get('budget')
         new_bud = item['overall']['after'].get('budget')
         if (
@@ -689,6 +691,125 @@ def _chunked_table(headers: Sequence[str], rows: Sequence[Sequence[Cell]], noun:
     return text
 
 
+def _trimmed_move_cell(row: JsonObject, color: str) -> str:
+    text = line(row['move_text'])
+    return f'[{text}]({analysis_url(row["end_position"], row["full_line"], color)})'
+
+
+def _chapters_cell(
+    cids: Sequence[str],
+    current_chapters: Mapping[str, JsonObject],
+    previous_chapters: Mapping[str, JsonObject],
+) -> str:
+    if not cids:
+        return '-'
+    ordered = sorted(cids, key=lambda cid: _chapter_sort_key(cid, current_chapters, previous_chapters))
+    return ', '.join(_chapter_link(cid, current_chapters, previous_chapters, full=False) for cid in ordered)
+
+
+def _trimmed_status_text(row: JsonObject, *, is_addition: bool) -> str:
+    reason = row.get('reason', '')
+    related = ', '.join(escape(m) for m in row.get('related_moves', ()))
+    if is_addition:
+        if reason == 'new':
+            label = 'New to repertoire'
+        elif reason == 'previously_cut':
+            label = 'Previously cut'
+        elif reason == 'now_played':
+            label = 'Previously unplayed'
+        elif reason == 'replaced' and related:
+            label = f'Replaced {related}'
+        elif reason == 'policy_updated' and related:
+            label = f'Policy updated (was {related})'
+        else:
+            label = 'Added to trimmed repertoire'
+        if row.get('pinned'):
+            label += '; pinned'
+        return label
+    if reason == 'cut':
+        return 'Cut by budget'
+    if reason == 'removed':
+        return 'Removed from repertoire'
+    if reason == 'no_longer_played':
+        return 'No longer played'
+    if reason == 'replaced' and related:
+        return f'Replaced by {related}'
+    if reason == 'policy_updated' and related:
+        return f'Policy updated (now {related})'
+    return 'Removed from trimmed repertoire'
+
+
+def _trimmed_section(item: JsonObject) -> list[str]:
+    trimmed = item.get('trimmed') or {}
+    if not trimmed.get('has_changes'):
+        return []
+    color = item['color']
+    current_chapters = item['current_chapters']
+    previous_chapters = item['previous_chapters']
+    added = trimmed.get('added', [])
+    removed = trimmed.get('removed', [])
+    budget_val = trimmed.get('budget')
+    pgn_path = trimmed.get('pgn_path')
+
+    file_part = (
+        f' ([{escape(pgn_path.rsplit("/", 1)[-1])}]({pgn_path}))' if isinstance(pgn_path, str) and pgn_path else ''
+    )
+    swap_parts: list[str] = []
+    if added:
+        swap_parts.append(f'{_plural(len(added), "move")} entered')
+    if removed:
+        swap_parts.append(f'{_plural(len(removed), "move")} left')
+    swap_text = ' and '.join(swap_parts) + ' the trimmed repertoire'
+
+    old_bud = item['overall']['before'].get('budget') or {}
+    new_bud = item['overall']['after'].get('budget') or {}
+    detail = ''
+    if old_bud and new_bud:
+        moves = _int_change(old_bud.get('decisions'), new_bud.get('decisions'))
+        score = _score_change(
+            old_bud.get('score'), old_bud.get('score_bounds'), new_bud.get('score'), new_bud.get('score_bounds')
+        )
+        detail = f' (kept moves: {moves}; trimmed score: {score})'
+
+    budget_prefix = f'At the {budget_val:,}-move budget{file_part}, ' if isinstance(budget_val, int) else ''
+    intro = f'{budget_prefix}{swap_text}{detail}.'
+    if not budget_prefix:
+        intro = intro[0].upper() + intro[1:]
+
+    text = section('### Trimmed repertoire changes', f'{color}-trimmed')
+    text += [intro, '']
+
+    if added:
+        text += [f'**Added to trimmed repertoire ({_plural(len(added), "move")})**', '']
+        rows: list[list[Cell]] = [
+            [
+                _branch_cell(row['position'], row['line'], color),
+                _trimmed_move_cell(row, color),
+                percentage(row.get('reach')),
+                _chapters_cell(row.get('chapters', []), current_chapters, previous_chapters),
+                _trimmed_status_text(row, is_addition=True),
+            ]
+            for row in added
+        ]
+        text += _chunked_table(['Position', 'Move', 'Position reach', 'Chapters', 'Status'], rows, 'added move')
+
+    if removed:
+        text += [f'**Removed from trimmed repertoire ({_plural(len(removed), "move")})**', '']
+        rows = [
+            [
+                _branch_cell(row['position'], row['line'], color),
+                _trimmed_move_cell(row, color),
+                percentage(row.get('reach')),
+                _chapters_cell(row.get('chapters', []), current_chapters, previous_chapters),
+                _trimmed_status_text(row, is_addition=False),
+            ]
+            for row in removed
+        ]
+        text += _chunked_table(['Position', 'Move', 'Position reach', 'Chapters', 'Status'], rows, 'removed move')
+
+    return text
+
+
 def _lines_section(item: JsonObject) -> list[str]:
     color = item['color']
     line_changes = item.get('lines', [])
@@ -780,6 +901,7 @@ def _color_section(item: JsonObject) -> list[str]:
     text += _config_and_evidence_section(item)
     text += _chapters_section(item)
     text += _played_moves_section(item)
+    text += _trimmed_section(item)
     text += _lines_section(item)
     return text
 

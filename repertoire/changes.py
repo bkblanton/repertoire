@@ -17,8 +17,20 @@ import chess.pgn
 
 from . import SCHEMA_VERSION
 from .attribution import write_bytes, write_text
-from .board_cache import canonical, children, fen_number, fen_position, move_text, next_number, route_line, san, turn
+from .board_cache import (
+    canonical,
+    child_position,
+    children,
+    fen_number,
+    fen_position,
+    move_text,
+    next_number,
+    route_line,
+    san,
+    turn,
+)
 from .budget import budget_from_config
+from .budget import pgn_path as budget_pgn_path
 from .chapter_order import DEFAULT_ORDER, saved_chapter_order
 from .context import selected_policy
 from .graph import chapter_ids, parse_games, read_games
@@ -127,6 +139,83 @@ def _san_path_text(root_fen: str, path: Sequence[str]) -> str:
             move_num += 1
         white_to_move = not white_to_move
     return ' '.join(tokens)
+
+
+def _route_move_number(route: str, fallback_root: str = chess.STARTING_FEN) -> int:
+    """Fullmove number for the next move after `route`."""
+    tokens = route.split()
+    if not tokens:
+        return fen_number(fallback_root)
+    last = tokens[-1]
+    if '...' in last:
+        prefix = last.split('...', 1)[0]
+        if prefix.isdigit():
+            return int(prefix) + 1
+    elif '.' in last:
+        prefix = last.split('.', 1)[0]
+        if prefix.isdigit():
+            return int(prefix)
+    return len(tokens) // 2 + 1
+
+
+def _capture_trimmed(
+    score_path: Path,
+    color: str,
+    color_bool: bool,
+    budget_data: JsonObject | None,
+    graph_chapters: Mapping[Position, set[str]],
+    position_info: Mapping[Position, tuple[str, float | None]],
+    selected_moves: Mapping[Position, JsonObject],
+    report_order_rank: Mapping[str, int],
+    chapter_root_fens: Mapping[str, str],
+) -> JsonObject | None:
+    if budget_data is None:
+        return None
+    budget_val = budget_data.get('budget')
+    if not isinstance(budget_val, int):
+        return None
+    at_budget = budget_data.get('at_budget') or {}
+    pgn_rel = (at_budget.get('pgn') or {}).get('path')
+    trimmed_pgn = (
+        report_directory(score_path) / pgn_rel
+        if isinstance(pgn_rel, str)
+        else budget_pgn_path(score_path, color, budget_val)
+    )
+    if not trimmed_pgn.is_file():
+        return None
+    trimmed_graph = parse_games(read_games(trimmed_pgn))
+    rank_default = len(report_order_rank)
+    moves_map: dict[Position, JsonObject] = {}
+    for pos, node in trimmed_graph.nodes.items():
+        if turn(pos) != color_bool or not node.edges:
+            continue
+        moves = sorted(node.edges)
+        ch_set = graph_chapters.get(pos) or node.chapters
+        ordered_ch = sorted(ch_set, key=lambda cid: (report_order_rank.get(cid, rank_default), cid))
+        fallback_root = chapter_root_fens.get(ordered_ch[0], chess.STARTING_FEN) if ordered_ch else chess.STARTING_FEN
+        if pos in position_info:
+            route, reach = position_info[pos]
+        elif pos in selected_moves:
+            route, reach = selected_moves[pos]['line'], selected_moves[pos].get('reach')
+        else:
+            route, reach = _san_path_text(fallback_root, node.path), None
+        moves_map[pos] = dict(
+            moves=moves,
+            sans={m: san(pos, m) for m in moves},
+            line=route,
+            move_num=_route_move_number(route, fallback_root),
+            reach=reach,
+            chapters=ordered_ch,
+        )
+    dropped = sorted({row['position'] for row in at_budget.get('dropped', []) if isinstance(row.get('position'), str)})
+    pinned = sorted({row['position'] for row in at_budget.get('pinned', []) if isinstance(row.get('position'), str)})
+    return dict(
+        budget=budget_val,
+        pgn_path=pgn_rel if isinstance(pgn_rel, str) else f'trimmed/{color}-{budget_val}-moves.pgn',
+        moves=moves_map,
+        dropped=dropped,
+        pinned=pinned,
+    )
 
 
 def _load_matching_companion(score_path: Path, score: JsonObject, score_sha256: str, family: str) -> JsonObject | None:
@@ -308,14 +397,31 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
         row = next((r for r in budget_data.get('levels', []) if r.get('budget') == budget_data['budget']), None)
         full = budget_data.get('levels', [None])[-1]
         if row is not None and full is not None:
+            pgn_rel = ((budget_data.get('at_budget') or {}).get('pgn') or {}).get('path')
             budget_summary = dict(
                 budget=budget_data['budget'],
                 decisions=row['decisions'],
+                dropped=row.get('dropped', max(0, full['decisions'] - row['decisions'])),
                 total_decisions=full['decisions'],
                 score=row['score'].get('raw_empirical_score'),
                 score_bounds=row['score'].get('conditional_bounds'),
                 leaving_earlier=row.get('leaving_earlier'),
+                pgn_path=pgn_rel,
             )
+
+    report_order_rank = {cid: i for i, cid in enumerate(report_ids)}
+    graph_chapters = {pos: node.chapters for pos, node in graph.nodes.items()}
+    trimmed = _capture_trimmed(
+        score_path,
+        color,
+        color_bool,
+        budget_data,
+        graph_chapters,
+        position_info,
+        selected_moves,
+        report_order_rank,
+        chapter_root_fens,
+    )
 
     engine_summary: JsonObject | None = None
     if engine_data is not None:
@@ -360,6 +466,7 @@ def _capture_color(score_path: Path, pgn_path: Path, config_path: Path | None) -
         chapters=chapters,
         selected_moves=selected_moves,
         alternatives=alternatives,
+        trimmed=trimmed,
         config=dict(
             chapter_order=order_mode,
             move_budget=move_budget,
@@ -429,12 +536,15 @@ def source_hashes(
     for color, score_path in zip(('white', 'black'), score_paths):
         path = Path(score_path)
         cfg = configs.get(color)
+        loaded = load_config(cfg) if cfg and Path(cfg).is_file() else {}
+        move_budget = budget_from_config(loaded)
         result[color] = dict(
             score=digest_fn(path),
             pgn=digest_fn(pgns[color]),
             config=digest_fn(cfg) if cfg else None,
             character=digest_fn(path.with_suffix('.character.json')),
             budget=digest_fn(path.with_suffix('.budget.json')),
+            trimmed_pgn=digest_fn(budget_pgn_path(path, color, move_budget)),
             engine=digest_fn(path.with_suffix('.engine.json')),
         )
     return result
@@ -1081,6 +1191,181 @@ def _diff_alternatives(old_alts: Mapping[Position, JsonObject], new_alts: Mappin
     return dict(added=added, removed=removed, changed=changed)
 
 
+def _trimmed_sort_key(row: JsonObject) -> tuple[float, str, str, str]:
+    return (-(row['reach'] or 0.0), row['line'], row['position'], row['move'])
+
+
+def _diff_trimmed(
+    old: JsonObject,
+    new: JsonObject,
+    old_repertoire_edges: Mapping[tuple[Position, str], set[str]],
+    new_repertoire_edges: Mapping[tuple[Position, str], set[str]],
+) -> JsonObject:
+    old_trimmed = old.get('trimmed')
+    new_trimmed = new.get('trimmed')
+    old_bud = old['overall'].get('budget') or {}
+    new_bud = new['overall'].get('budget') or {}
+    old_budget = old_trimmed.get('budget') if isinstance(old_trimmed, Mapping) else old_bud.get('budget')
+    new_budget = new_trimmed.get('budget') if isinstance(new_trimmed, Mapping) else new_bud.get('budget')
+    pgn_path = new_trimmed.get('pgn_path') if isinstance(new_trimmed, Mapping) else new_bud.get('pgn_path')
+    same_budget = old_budget is not None and new_budget is not None and old_budget == new_budget
+    if not same_budget or not isinstance(old_trimmed, Mapping) or not isinstance(new_trimmed, Mapping):
+        return dict(
+            budget=new_budget,
+            same_budget=same_budget,
+            pgn_path=pgn_path,
+            has_changes=False,
+            added=[],
+            removed=[],
+        )
+
+    old_dropped = set(old_trimmed.get('dropped', ()))
+    new_dropped = set(new_trimmed.get('dropped', ()))
+    old_bud_dropped = old_bud.get('dropped')
+    new_bud_dropped = new_bud.get('dropped')
+    if not (old_dropped or new_dropped or old_bud_dropped or new_bud_dropped):
+        return dict(
+            budget=new_budget,
+            same_budget=True,
+            pgn_path=pgn_path,
+            has_changes=False,
+            added=[],
+            removed=[],
+        )
+
+    old_moves_map: Mapping[Position, JsonObject] = old_trimmed.get('moves', {})
+    new_moves_map: Mapping[Position, JsonObject] = new_trimmed.get('moves', {})
+    old_pinned = set(old_trimmed.get('pinned', ()))
+    new_pinned = set(new_trimmed.get('pinned', ()))
+    new_selected: Mapping[Position, JsonObject] = new.get('selected_moves', {})
+    new_order_rank = {cid: i for i, cid in enumerate(new.get('report_order', ()))}
+    old_order_rank = {cid: i for i, cid in enumerate(old.get('report_order', ()))}
+
+    def ordered_chapters(cids: Collection[str]) -> list[str]:
+        return sorted(
+            set(cids),
+            key=lambda cid: (
+                0 if cid in new_order_rank else 1,
+                new_order_rank.get(cid, old_order_rank.get(cid, 999_999)),
+                cid,
+            ),
+        )
+
+    def move_row(
+        pos: Position,
+        uci: str,
+        entry: JsonObject,
+        *,
+        reach: float | None,
+        chapters: Collection[str],
+        reason: str,
+        related_moves: Sequence[str] = (),
+        pinned: bool = False,
+    ) -> JsonObject:
+        route = str(entry.get('line', ''))
+        move_num = entry.get('move_num')
+        num = int(move_num) if isinstance(move_num, int) else _route_move_number(route)
+        tok = move_text(pos, num, uci)
+        full_line = f'{route} {tok}'.strip()
+        end_pos = child_position(pos, uci) or pos
+        move_san = (entry.get('sans') or {}).get(uci) or san(pos, uci)
+        return dict(
+            position=pos,
+            line=route,
+            move=uci,
+            san=move_san,
+            move_text=tok,
+            full_line=full_line,
+            end_position=end_pos,
+            reach=reach,
+            chapters=ordered_chapters(chapters),
+            reason=reason,
+            related_moves=list(related_moves),
+            pinned=pinned,
+        )
+
+    added: list[JsonObject] = []
+    removed: list[JsonObject] = []
+
+    for pos in set(old_moves_map) | set(new_moves_map):
+        o_entry = old_moves_map.get(pos)
+        n_entry = new_moves_map.get(pos)
+        o_moves: list[str] = list(o_entry['moves']) if o_entry else []
+        n_moves: list[str] = list(n_entry['moves']) if n_entry else []
+        o_set, n_set = set(o_moves), set(n_moves)
+        if o_set == n_set:
+            continue
+
+        for uci in sorted(n_set - o_set):
+            assert n_entry is not None
+            newly_pinned = pos in new_pinned and pos not in old_pinned
+            related: list[str] = []
+            if o_entry is not None:
+                related = [(o_entry.get('sans') or {}).get(m) or san(pos, m) for m in o_moves]
+                reason = 'replaced' if len(o_moves) == 1 and len(n_moves) == 1 else 'policy_updated'
+            elif (pos, uci) not in old_repertoire_edges:
+                reason = 'new'
+            elif pos in old_dropped:
+                reason = 'previously_cut'
+            else:
+                reason = 'now_played'
+            ch_ids = new_repertoire_edges.get((pos, uci)) or n_entry.get('chapters', ())
+            added.append(
+                move_row(
+                    pos,
+                    uci,
+                    n_entry,
+                    reach=n_entry.get('reach'),
+                    chapters=ch_ids,
+                    reason=reason,
+                    related_moves=related,
+                    pinned=newly_pinned,
+                )
+            )
+
+        for uci in sorted(o_set - n_set):
+            assert o_entry is not None
+            related = []
+            if n_entry is not None:
+                related = [(n_entry.get('sans') or {}).get(m) or san(pos, m) for m in n_moves]
+                reason = 'replaced' if len(o_moves) == 1 and len(n_moves) == 1 else 'policy_updated'
+            elif (pos, uci) not in new_repertoire_edges:
+                reason = 'removed'
+            elif pos in new_dropped:
+                reason = 'cut'
+            else:
+                reason = 'no_longer_played'
+            cur_reach = new_selected.get(pos, {}).get('reach')
+            reach = cur_reach if cur_reach is not None else o_entry.get('reach')
+            ch_ids = (
+                new_repertoire_edges.get((pos, uci))
+                or old_repertoire_edges.get((pos, uci))
+                or o_entry.get('chapters', ())
+            )
+            removed.append(
+                move_row(
+                    pos,
+                    uci,
+                    o_entry,
+                    reach=reach,
+                    chapters=ch_ids,
+                    reason=reason,
+                    related_moves=related,
+                )
+            )
+
+    added.sort(key=_trimmed_sort_key)
+    removed.sort(key=_trimmed_sort_key)
+    return dict(
+        budget=new_budget,
+        same_budget=True,
+        pgn_path=pgn_path,
+        has_changes=bool(added or removed),
+        added=added,
+        removed=removed,
+    )
+
+
 def _diff_color(old: JsonObject, new: JsonObject) -> JsonObject:
     color: str = new['color']
     color_bool = color == 'white'
@@ -1170,6 +1455,7 @@ def _diff_color(old: JsonObject, new: JsonObject) -> JsonObject:
 
     played_moves = _diff_played_moves(old.get('selected_moves', {}), new.get('selected_moves', {}))
     alternatives = _diff_alternatives(old.get('alternatives', {}), new.get('alternatives', {}))
+    trimmed = _diff_trimmed(old, new, old_repertoire_edges, new_repertoire_edges)
     config_changes = _diff_config(
         old['config'], new['config'], old.get('selected_moves', {}), new.get('selected_moves', {})
     )
@@ -1206,6 +1492,8 @@ def _diff_color(old: JsonObject, new: JsonObject) -> JsonObject:
         lines_reordered=lines_reordered_total,
         played_moves_changed=len(played_moves),
         alternatives_changed=alt_changed_count,
+        trimmed_added=len(trimmed['added']),
+        trimmed_removed=len(trimmed['removed']),
         config_changed=len(config_changes),
         evidence_refreshed=refreshed,
         engine_changed=int(engine_diff['changed']),
@@ -1222,6 +1510,7 @@ def _diff_color(old: JsonObject, new: JsonObject) -> JsonObject:
             line_changes,
             played_moves,
             alt_changed_count > 0,
+            trimmed['has_changes'],
             config_changes,
             evidence_diff['changed'],
             engine_diff['changed'],
@@ -1255,6 +1544,7 @@ def _diff_color(old: JsonObject, new: JsonObject) -> JsonObject:
         ),
         played_moves=played_moves,
         alternatives=alternatives,
+        trimmed=trimmed,
         lines=line_changes,
         current_chapters=current_chapters,
         previous_chapters=previous_chapters,
@@ -1323,6 +1613,10 @@ def color_summary_parts(color_diff: JsonObject) -> list[str]:
         parts.append(f"{_plural(c['lines_reordered'], 'variation')} reordered")
     if c['played_moves_changed']:
         parts.append(f"{_plural(c['played_moves_changed'], 'played move')} changed")
+    if c.get('trimmed_added'):
+        parts.append(f"{_plural(c['trimmed_added'], 'trimmed move')} added")
+    if c.get('trimmed_removed'):
+        parts.append(f"{_plural(c['trimmed_removed'], 'trimmed move')} removed")
     if c['config_changed']:
         parts.append('configuration updated')
     if c['evidence_refreshed']:

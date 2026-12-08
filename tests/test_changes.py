@@ -572,3 +572,163 @@ def test_changes_cli_shows_summary_and_rerenders(tmp_path, monkeypatch, capsys):
     assert 'White:' in out and '1 line added' in out
     assert md_path.read_text(encoding='utf-8') == expected
     assert render(json.loads((data_dir / 'changes.json').read_text(encoding='utf-8'))) == expected
+
+
+def test_trimmed_repertoire_swaps_at_same_budget_and_omits_when_budget_changes(tmp_path, monkeypatch):
+    # Give each leaf a clear win-rate spread so budget=7 keeps 7 of 8 own moves and cuts only the weakest 1-move leaf
+    # (Caro 3.exd5: 2.d4 already scores 80% vs 1...c6's 50%, while 3.exd5 only nudges it to 81%).
+    tables = dict(
+        BASE_TABLES,
+        **{
+            position('e4 e5 Nf3 Nc6'): [('f1b5', 140, 0, 10), ('f1c4', 138, 0, 12)],
+            position('e4 e5 Nf3 Nc6 Bb5'): [('a7a6', 140, 0, 10)],
+            position('e4 e5 Nf3 Nc6 Bc4'): [('f8c5', 138, 0, 12)],
+            position('e4 e5 Nf3 Nf6'): [('f3e5', 75, 0, 25), ('b1c3', 50, 0, 50)],
+            position('e4 e5 Nf3 Nf6 Nxe5'): [('d7d6', 75, 0, 25)],
+            position('e4 e6 d4 d5'): [('b1d2', 130, 0, 20), ('b1c3', 50, 0, 50)],
+            position('e4 e6 d4 d5 Nd2'): [('g8f6', 130, 0, 20)],
+            position('e4 c6 d4'): [('d7d5', 80, 0, 20)],
+            position('e4 c6 d4 d5'): [('e4d5', 81, 0, 19), ('b1c3', 50, 0, 50)],
+            position('e4 c6 d4 d5 exd5'): [('c6d5', 81, 0, 19)],
+            position('e4 c5'): [('b1c3', 98, 0, 2), ('g1f3', 50, 0, 50)],
+            position('e4 c5 Nc3'): [('b8c6', 98, 0, 2)],
+        },
+    )
+    run, white, black, wcfg, bcfg, cache = _make_workspace(
+        tmp_path,
+        monkeypatch,
+        BASE_WHITE,
+        BASE_BLACK,
+        tables=tables,
+        white_config={'policy': {}, 'move_budget': 7},
+    )
+    run()
+
+    # 1. Pinning a previously cut position at the same budget swaps it in and cuts another move (7 -> 7).
+    caro_leaf = position('e4 c6 d4 d5')
+    wcfg.write_text(
+        json.dumps({'policy': {}, 'move_budget': 7, 'keep': [caro_leaf]}),
+        encoding='utf-8',
+    )
+    res_pin = run()
+    assert res_pin['changes']['status'] == 'updated'
+    diff_pin = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    w_trimmed = diff_pin['colors']['white']['trimmed']
+    assert w_trimmed['same_budget'] is True
+    assert w_trimmed['has_changes'] is True
+    assert any(
+        r['position'] == caro_leaf and r['san'] == 'exd5' and r['reason'] == 'previously_cut' and r['pinned']
+        for r in w_trimmed['added']
+    )
+    assert len(w_trimmed['removed']) == 1
+    assert w_trimmed['removed'][0]['reason'] == 'cut'
+
+    md_pin = (tmp_path / 'changes.md').read_text(encoding='utf-8')
+    assert '### Trimmed repertoire changes' in md_pin
+    assert '[white-7-moves.pgn](trimmed/white-7-moves.pgn)' in md_pin
+    assert '**Added to trimmed repertoire (1 move)**' in md_pin
+    assert '**Removed from trimmed repertoire (1 move)**' in md_pin
+    assert 'Previously cut; pinned' in md_pin
+    assert 'Cut by budget' in md_pin
+    assert '3. exd5' in md_pin
+    assert '\u2014' not in md_pin
+    check_links(tmp_path)
+
+    # 2. Refreshing Explorer evidence alone (same PGN, same config, same budget) swaps moves in/out.
+    wcfg.write_text(json.dumps({'policy': {}, 'move_budget': 7}), encoding='utf-8')
+    run()
+    for pos_key, rows in (
+        (position('e4 c6 d4 d5'), [('e4d5', 99, 0, 1), ('b1c3', 10, 0, 90)]),
+        (position('e4 c6 d4 d5 exd5'), [('c6d5', 99, 0, 1)]),
+        (position('e4 e5 Nf3 Nf6'), [('f3e5', 51, 0, 49), ('b1c3', 50, 0, 50)]),
+        (position('e4 e5 Nf3 Nf6 Nxe5'), [('d7d6', 51, 0, 49)]),
+    ):
+        totals = [sum(r[i] for r in rows) for i in (1, 2, 3)]
+        info = cache_row(cache, pos_key, data(*totals, rows))
+        cached_file = cache / f"{info['cache_key']}.json"
+        payload = json.loads(cached_file.read_text(encoding='utf-8'))
+        payload['retrieved_at'] = '2026-12-07'
+        cached_file.write_text(json.dumps(payload), encoding='utf-8')
+    res_ev = run()
+    assert res_ev['changes']['status'] == 'updated'
+    diff_ev = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    ev_trimmed = diff_ev['colors']['white']['trimmed']
+    assert ev_trimmed['has_changes'] is True
+    assert any(r['san'] == 'exd5' and r['reason'] == 'previously_cut' for r in ev_trimmed['added'])
+    assert any(r['san'] == 'Nxe5' and r['reason'] == 'cut' for r in ev_trimmed['removed'])
+    assert '1 trimmed move added, 1 trimmed move removed' in res_ev['changes']['summary']
+    check_links(tmp_path)
+
+    # 3. Adding a new high-value line at the same budget enters as 'new' and cuts an existing move.
+    sicilian_ch = '[ChapterURL "https://lichess.org/study/w/sicilian"]\n[ChapterName "Sicilian"]\n\n1. e4 c5 2. Nc3 *'
+    with_sicilian = BASE_WHITE + '\n\n' + sicilian_ch
+    _cache_all(cache, with_sicilian, tables=tables)
+    white.write_text(with_sicilian, encoding='utf-8')
+    run()
+    diff_new = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    new_trimmed = diff_new['colors']['white']['trimmed']
+    assert new_trimmed['has_changes'] is True
+    assert any(r['san'] == 'Nc3' and r['reason'] == 'new' for r in new_trimmed['added'])
+    assert any(r['reason'] == 'cut' for r in new_trimmed['removed'])
+    md_new = (tmp_path / 'changes.md').read_text(encoding='utf-8')
+    assert 'New to repertoire' in md_new
+    assert 'Cut by budget' in md_new
+    check_links(tmp_path)
+
+    # 4. Replacing a kept move at the same position shows Replaced / Replaced by.
+    with_alt = with_sicilian.replace('3. Bb5 *', '3. Bb5 (3. Bc4) *')
+    white.write_text(with_alt, encoding='utf-8')
+    wcfg.write_text(
+        json.dumps({'policy': {position('e4 e5 Nf3 Nc6'): 'f1c4'}, 'move_budget': 7}),
+        encoding='utf-8',
+    )
+    run()
+    diff_rep = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    rep_trimmed = diff_rep['colors']['white']['trimmed']
+    assert rep_trimmed['has_changes'] is True
+    assert any(
+        r['san'] == 'Bc4' and r['reason'] == 'replaced' and r['related_moves'] == ['Bb5'] for r in rep_trimmed['added']
+    )
+    assert any(
+        r['san'] == 'Bb5' and r['reason'] == 'replaced' and r['related_moves'] == ['Bc4']
+        for r in rep_trimmed['removed']
+    )
+    md_rep = (tmp_path / 'changes.md').read_text(encoding='utf-8')
+    assert 'Replaced Bb5' in md_rep
+    assert 'Replaced by Bc4' in md_rep
+    check_links(tmp_path)
+
+    # 5. Changing the move budget itself suppresses the trimmed move-by-move diff section.
+    wcfg.write_text(json.dumps({'policy': {}, 'move_budget': 4}), encoding='utf-8')
+    run()
+    diff_bud = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    bud_trimmed = diff_bud['colors']['white']['trimmed']
+    assert bud_trimmed['same_budget'] is False
+    assert bud_trimmed['has_changes'] is False
+    md_bud = (tmp_path / 'changes.md').read_text(encoding='utf-8')
+    assert '### Trimmed repertoire changes' not in md_bud
+    assert '7 moves → 4 moves' in md_bud
+    check_links(tmp_path)
+
+    # 6. Adding a low-value line that stays cut at the same budget does not emit a trimmed diff.
+    with_extra_cut = with_alt.replace('3. Nxe5 *', '3. Nxe5 d6 4. Nf3 *')
+    _cache_all(cache, with_extra_cut, tables=tables)
+    white.write_text(with_extra_cut, encoding='utf-8')
+    run()
+    diff_nocut = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    assert diff_nocut['colors']['white']['trimmed']['has_changes'] is False
+    assert '### Trimmed repertoire changes' not in (tmp_path / 'changes.md').read_text(encoding='utf-8')
+    check_links(tmp_path)
+
+    # 7. Legacy snapshot without `trimmed` degrades gracefully without false trimmed additions.
+    snap_path = tmp_path / 'data' / changes.SNAPSHOT_NAME
+    snap = json.loads(snap_path.read_text(encoding='utf-8'))
+    snap['colors']['white'].pop('trimmed', None)
+    snap_path.write_text(json.dumps(snap), encoding='utf-8')
+    renamed_sicilian = with_extra_cut.replace('[ChapterName "Sicilian"]', '[ChapterName "Closed Sicilian"]')
+    white.write_text(renamed_sicilian, encoding='utf-8')
+    run()
+    diff_legacy = json.loads((tmp_path / 'data' / 'changes.json').read_text(encoding='utf-8'))
+    assert diff_legacy['colors']['white']['trimmed']['has_changes'] is False
+    assert 'trimmed' in json.loads(snap_path.read_text(encoding='utf-8'))['colors']['white']
+    check_links(tmp_path)
