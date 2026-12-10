@@ -917,7 +917,6 @@ def _summarize_scope(
     ks_own_median = float(factors_out['king_safety']['own']['p50'])
     ks_own_p10 = float(factors_out['king_safety']['own']['p10'])
     ks_own_p90 = float(factors_out['king_safety']['own']['p90'])
-    act_net_median = float(factors_out['piece_activity']['net']['p50'])
 
     # Exposed own king: quiet leaves below median own king safety, weighted by reach * shortfall.
     exposed = [r for r in candidates if r['king_safety_own'] < ks_own_median - 0.05]
@@ -938,22 +937,6 @@ def _summarize_scope(
             r['position'],
         ),
     )[:EXTREME_LIMIT]
-
-    # Lowest piece activity: quiet leaves below median net activity, weighted by reach * shortfall.
-    passive = [r for r in candidates if r['piece_activity_net'] < act_net_median - 0.05]
-    if not passive:
-        passive = sorted(candidates, key=lambda r: (r['piece_activity_net'], -r['reach'], r['position']))[
-            :EXTREME_LIMIT
-        ]
-    else:
-        passive = sorted(
-            passive,
-            key=lambda r: (
-                -(r['reach'] * (act_net_median - r['piece_activity_net'])),
-                r['piece_activity_net'],
-                r['position'],
-            ),
-        )[:EXTREME_LIMIT]
 
     # Clean output copies without mutating shared dicts.
     def _clean_leaf(r: JsonObject) -> JsonObject:
@@ -981,7 +964,6 @@ def _summarize_scope(
     extremes: JsonObject = dict(
         exposed_king=[_clean_leaf(r) for r in exposed],
         safest_king=[_clean_leaf(r) for r in safest] if (ks_own_p90 - ks_own_p10) >= 0.25 else [],
-        lowest_activity=[_clean_leaf(r) for r in passive],
     )
 
     return dict(

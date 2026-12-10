@@ -1202,28 +1202,32 @@ def _hce_extremes_details(
     extremes = hce_scope.get('extremes') or {}
     exposed = extremes.get('exposed_king') or []
     safest = (extremes.get('safest_king') or []) if scope_id != 'overall' else []
-    passive = extremes.get('lowest_activity') or []
-    if not (exposed or safest or passive):
+    if not (exposed or safest):
         return []
     reach_hdr = position_reach_label(scope)
     summary_label = (
-        'Quiet-leaf extremes in this chapter'
+        'Quiet-leaf king-safety extremes in this chapter'
         if scope_id != 'overall'
-        else 'Quiet-leaf extremes: exposed kings and lowest piece activity'
+        else 'Quiet-leaf king-safety extremes: most exposed own king'
     )
     lines: list[str] = ['<details>', f'<summary>{summary_label}</summary>', '']
 
-    def leaf_rows(items: Sequence[JsonObject], primary_first: str) -> list[list[Cell]]:
+    def leaf_rows(items: Sequence[JsonObject]) -> list[list[Cell]]:
         rows: list[list[Cell]] = []
         for item in items:
-            ks = _hce_leaf_ks_cell(item)
-            act = _hce_leaf_act_cell(item)
-            cols = [ks, act] if primary_first == 'king_safety' else [act, ks]
             line_cell = refs.position_cell(item)
             pv_san = item.get('pv_san')
             if pv_san:
                 line_cell += f'<br>PV: {escape(pv_san)}'
-            rows.append([line_cell, refs.sources(item), reach_cell(item['reach']), *cols])
+            rows.append(
+                [
+                    line_cell,
+                    refs.sources(item),
+                    reach_cell(item['reach']),
+                    _hce_leaf_ks_cell(item),
+                    _hce_leaf_act_cell(item),
+                ]
+            )
         return rows
 
     if exposed:
@@ -1234,7 +1238,7 @@ def _hce_extremes_details(
             '',
             *table(
                 ['Line', 'Chapter source', reach_hdr, 'King safety', 'Piece activity'],
-                leaf_rows(exposed, 'king_safety'),
+                leaf_rows(exposed),
             ),
         ]
     if safest:
@@ -1245,18 +1249,7 @@ def _hce_extremes_details(
             '',
             *table(
                 ['Line', 'Chapter source', reach_hdr, 'King safety', 'Piece activity'],
-                leaf_rows(safest, 'king_safety'),
-            ),
-        ]
-    if passive:
-        lines += [
-            '**Lowest piece activity**',
-            '',
-            'Quiet leaves with low net piece activity, weighted by reach and shortfall below the median.',
-            '',
-            *table(
-                ['Line', 'Chapter source', reach_hdr, 'Piece activity', 'King safety'],
-                leaf_rows(passive, 'piece_activity'),
+                leaf_rows(safest),
             ),
         ]
     lines += ['</details>', '']

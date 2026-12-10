@@ -375,6 +375,8 @@ def test_hce_stage_and_report_rendering_with_and_without_store(tmp_path, monkeyp
     assert 'Positional profile where preparation ends (Stockfish 16 HCE)' in sec
     assert 'along the engine PV' in sec
     assert 'PV: g3 Nc6 Bg2 Bc5 Nge2 d6' in sec
+    assert 'Most exposed own king' in sec
+    assert 'Lowest piece activity' not in sec
     assert 'Chapter positional profiles' in sec
     assert '80%:' in sec
     assert 'You ' in sec and 'Opp ' in sec
