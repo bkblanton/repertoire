@@ -346,6 +346,7 @@ def test_entire_cached_pipeline_keeps_two_readable_reports(tmp_path, monkeypatch
         budget,
         character,
         engine,
+        hce,
         openings,
         position_correlations,
         preparation,
@@ -361,7 +362,7 @@ def test_entire_cached_pipeline_keeps_two_readable_reports(tmp_path, monkeypatch
     report, cache = run_fixture(data, monkeypatch)
     path = data / 'white.json'
     original = path.read_bytes()
-    for module in [vulnerabilities, preparation, character, ratings, openings, report_insights, engine]:
+    for module in [vulnerabilities, preparation, character, ratings, openings, report_insights, engine, hce]:
         monkeypatch.setattr(sys, 'argv', ['analysis', str(path), '--cache', str(cache)])
         module.main()
     monkeypatch.setattr(sys, 'argv', ['budget', str(path), '--cache', str(cache), '--budget', '250'])

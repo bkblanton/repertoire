@@ -177,7 +177,7 @@ def batch(tmp_path, monkeypatch):
 def test_batch_renders_once_and_reuses_unchanged_color(batch):
     run, white, black, renders = batch
     first = run()
-    assert first['built'] == 21 and renders == [1]
+    assert first['built'] == 23 and renders == [1]
     data_dir = white.parent / 'data'
     assert (data_dir / 'opponent-rating-score-correlation.json').is_file()
     assert (data_dir / 'prepared-depth-gain-correlation.json').is_file()
@@ -186,13 +186,13 @@ def test_batch_renders_once_and_reuses_unchanged_color(batch):
     assert '\n### Opponent rating and score improvement\n' in (white.parent / 'report.md').read_text(encoding='utf-8')
     old = build.file_inputs(data_dir.glob('white*.json'))
     second = run()
-    assert second['built'] == 0 and second['reused'] == 21 and renders == [1]
+    assert second['built'] == 0 and second['reused'] == 23 and renders == [1]
     black.write_text(black.read_text().replace('e4 e5', 'e4 {new comment} e5'))
     changed = run()
-    assert changed['reused'] == 9 and changed['built'] == 12 and renders == [1, 1]
+    assert changed['reused'] == 10 and changed['built'] == 13 and renders == [1, 1]
     assert build.file_inputs(data_dir.glob('white*.json')) == old
     forced = run(force=True)
-    assert forced['built'] == 21 and renders == [1, 1, 1]
+    assert forced['built'] == 23 and renders == [1, 1, 1]
 
 
 def test_failed_batch_preserves_readable_reports_and_resumes(batch, monkeypatch):
@@ -208,7 +208,7 @@ def test_failed_batch_preserves_readable_reports_and_resumes(batch, monkeypatch)
     assert renders == [] and full.read_text() == 'previous successful report'
     monkeypatch.setattr(build.preparation, 'analyze', original)
     resumed = run()
-    assert resumed['reused'] == 4 and resumed['built'] == 17 and renders == [1]
+    assert resumed['reused'] == 4 and resumed['built'] == 19 and renders == [1]
 
 
 def test_presentation_change_only_renders_and_missing_analysis_rebuilds_dependants(batch, monkeypatch):
@@ -223,7 +223,7 @@ def test_presentation_change_only_renders_and_missing_analysis_rebuilds_dependan
         ),
     )
     changed = run()
-    assert changed['built'] == 1 and changed['reused'] == 20
+    assert changed['built'] == 1 and changed['reused'] == 22
     assert changed['steps'][-1]['step'] == 'render' and renders == [1, 1]
     (black.parent / 'data' / 'black.character.json').unlink()
     recovered = run()
@@ -269,7 +269,7 @@ def test_build_auto_imports_evals_reuses_and_honors_opt_out(batch, monkeypatch):
 
     # Opting out skips the export scan and leaves the engine view unresolved.
     skipped = run(import_evals=False)
-    assert skipped['built'] == 21
+    assert skipped['built'] == 23
     data_dir = white.parent / 'data'
     assert json.loads((data_dir / 'white.engine.json').read_text(encoding='utf-8'))['status'] == 'unresolved_evidence'
     assert not evals.STORE.exists()
@@ -356,20 +356,20 @@ def test_parallel_build_matches_sequential_and_reuses_checkpoints(batch):
         run(workers=0)
 
     first = run(workers=2)
-    assert first['built'] == 21 and renders == [1]
+    assert first['built'] == 23 and renders == [1]
     data_dir = white.parent / 'data'
     parallel_report = (white.parent / 'report.md').read_text(encoding='utf-8')
     parallel_summary = (white.parent / 'summary.md').read_text(encoding='utf-8')
 
     # Unchanged rerun reuses every checkpointed step without rebuilding.
     reused = run(workers=2)
-    assert reused['built'] == 0 and reused['reused'] == 21 and renders == [1]
+    assert reused['built'] == 0 and reused['reused'] == 23 and renders == [1]
 
     # Editing only Black rebuilds only Black + cross-color steps + render, leaving White untouched.
     old_white = build.file_inputs(data_dir.glob('white*.json'))
     black.write_text(black.read_text().replace('e4 e5', 'e4 {parallel comment} e5'))
     incremental = run(workers=2)
-    assert incremental['reused'] == 9 and incremental['built'] == 12 and renders == [1, 1]
+    assert incremental['reused'] == 10 and incremental['built'] == 13 and renders == [1, 1]
     assert build.file_inputs(data_dir.glob('white*.json')) == old_white
 
     # A forced sequential rebuild on the same inputs must produce the exact same Markdown reports.
@@ -382,7 +382,7 @@ def test_parallel_build_matches_sequential_and_reuses_checkpoints(batch):
 
     black.write_text(black.read_text().replace('e4 {parallel comment} e5', 'e4 e5'))
     seq = run(workers=1, force=True)
-    assert seq['built'] == 21
+    assert seq['built'] == 23
     assert normalize((white.parent / 'report.md').read_text(encoding='utf-8')) == normalize(parallel_report)
     assert normalize((white.parent / 'summary.md').read_text(encoding='utf-8')) == normalize(parallel_summary)
 

@@ -13,7 +13,9 @@ from ..sharpness import stopping_wdl
 from ..sharpness import summarize as summarize_outcomes
 from ..spread import stopping_counts
 
-Family = Literal['vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine', 'budget']
+Family = Literal[
+    'vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine', 'hce', 'budget'
+]
 FAMILIES: tuple[Family, ...] = (
     'vulnerabilities',
     'preparation',
@@ -22,6 +24,7 @@ FAMILIES: tuple[Family, ...] = (
     'openings',
     'insights',
     'engine',
+    'hce',
     'budget',
 )
 # Companions built from other companions, which must still match the files they were built from.
@@ -29,6 +32,7 @@ SUPPORTED: dict[str, set[str]] = {
     'ratings': {'preparation'},
     'insights': {'preparation', 'character', 'vulnerabilities', 'openings'},
     'engine': {'preparation', 'vulnerabilities'},
+    'hce': {'preparation'},
 }
 
 
@@ -51,6 +55,7 @@ class Bundle(TypedDict):
     openings: NotRequired[JsonObject]
     insights: NotRequired[JsonObject]
     engine: NotRequired[JsonObject]
+    hce: NotRequired[JsonObject]
     budget: NotRequired[JsonObject]
 
 

@@ -22,6 +22,7 @@ COMMANDS = [
     ('openings', 'openings', 'Opening names, reach and first-entry cohorts'),
     ('insights', 'report_insights', 'Gap priorities, branch-score spread and gain intervals'),
     ('engine', 'engine', 'Engine evaluations where preparation ends and of the moves, from the evaluation store'),
+    ('hce', 'hce', 'Stockfish 16 classical HCE positional profiles at quiet leaves'),
     ('budget', 'budget', 'Trim the repertoire to move budgets and write the trimmed PGN for your budget'),
     ('correlations', 'position_correlations', 'Prepared depth versus continuation gain'),
     ('rating-correlations', 'rating_correlations', 'Opponent rating versus score within parent positions'),

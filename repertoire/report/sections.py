@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from ..board_cache import children, san
+from ..hce import FACTORS as HCE_FACTORS
 from ..preparation import line_text
 from ..schema import JsonObject
 from ..stats import cell
@@ -1126,6 +1127,269 @@ def engine_resolved(bundle: Bundle) -> bool:
     return (bundle.get('engine') or {}).get('status') == Status.RESOLVED
 
 
+def hce_resolved(bundle: Bundle) -> bool:
+    return (bundle.get('hce') or {}).get('status') == Status.RESOLVED
+
+
+def _hce_val(value: float | None, signed: bool = True) -> str:
+    if value is None:
+        return 'n/a'
+    cleaned = 0.0 if abs(value) < 0.005 else value
+    return format(cleaned, f'{"+" if signed else ""}.2f')
+
+
+def _hce_range(dist: JsonObject | None) -> str:
+    if not dist or dist.get('p10') is None or dist.get('p90') is None:
+        return 'n/a'
+    return f'{_hce_val(dist["p10"])} to {_hce_val(dist["p90"])}'
+
+
+def _hce_coverage_sentence(hce_scope: JsonObject, scope_id: str) -> str:
+    total = float(hce_scope.get('total_reach') or 0.0)
+    if total <= 0:
+        return ''
+    cov = percentage(hce_scope.get('quiet_coverage'))
+    pv_share = float(hce_scope.get('pv_reach') or 0.0) / total
+    leaf_share = float(hce_scope.get('leaf_fallback_reach') or 0.0) / total
+    mean_plies = hce_scope.get('mean_pv_plies')
+    source_parts: list[str] = []
+    if pv_share >= 0.0005:
+        plies_note = f', avg {mean_plies:.1f} plies' if mean_plies is not None else ''
+        source_parts.append(f'{percentage(pv_share)} along the engine PV{plies_note}')
+    if leaf_share >= 0.0005:
+        source_parts.append(f'{percentage(leaf_share)} at quiet leaves without a PV')
+    excluded_parts: list[str] = []
+    for key, label in (
+        ('excluded_pv_terminal_reach', 'terminal PV'),
+        ('excluded_in_check_reach', 'in check'),
+        ('excluded_recapture_reach', 'pending recaptures'),
+        ('excluded_tactical_reach', 'winning captures'),
+        ('missing_reach', 'uncached'),
+    ):
+        share = float(hce_scope.get(key) or 0.0) / total
+        if share >= 0.0005:
+            excluded_parts.append(f'{percentage(share)} {label}')
+    scope_phrase = ' in this chapter' if scope_id != 'overall' else ''
+    details: list[str] = []
+    if source_parts:
+        details.append('; '.join(source_parts))
+    if excluded_parts:
+        details.append('excluding ' + ', '.join(excluded_parts))
+    suffix = f' ({"; ".join(details)})' if details else ''
+    return f'Quiet evaluations cover {cov} of non-terminal stops{scope_phrase}{suffix}.'
+
+
+def _hce_leaf_ks_cell(row: JsonObject) -> str:
+    return (
+        f'{_hce_val(row.get("king_safety_net"))}<br>'
+        f'You {_hce_val(row.get("king_safety_own"))} · Opp {_hce_val(row.get("king_safety_opp"))}'
+    )
+
+
+def _hce_leaf_act_cell(row: JsonObject) -> str:
+    return (
+        f'{_hce_val(row.get("piece_activity_net"))}<br>'
+        f'You {_hce_val(row.get("piece_activity_own"))} · Opp {_hce_val(row.get("piece_activity_opp"))}'
+    )
+
+
+def _hce_extremes_details(
+    hce_scope: JsonObject,
+    scope: JsonObject,
+    refs: Chapters,
+    scope_id: str,
+) -> list[str]:
+    extremes = hce_scope.get('extremes') or {}
+    exposed = extremes.get('exposed_king') or []
+    safest = (extremes.get('safest_king') or []) if scope_id != 'overall' else []
+    passive = extremes.get('lowest_activity') or []
+    if not (exposed or safest or passive):
+        return []
+    reach_hdr = position_reach_label(scope)
+    summary_label = (
+        'Quiet-leaf extremes in this chapter'
+        if scope_id != 'overall'
+        else 'Quiet-leaf extremes: exposed kings and lowest piece activity'
+    )
+    lines: list[str] = ['<details>', f'<summary>{summary_label}</summary>', '']
+
+    def leaf_rows(items: Sequence[JsonObject], primary_first: str) -> list[list[Cell]]:
+        rows: list[list[Cell]] = []
+        for item in items:
+            ks = _hce_leaf_ks_cell(item)
+            act = _hce_leaf_act_cell(item)
+            cols = [ks, act] if primary_first == 'king_safety' else [act, ks]
+            line_cell = refs.position_cell(item)
+            pv_san = item.get('pv_san')
+            if pv_san:
+                line_cell += f'<br>PV: {escape(pv_san)}'
+            rows.append([line_cell, refs.sources(item), reach_cell(item['reach']), *cols])
+        return rows
+
+    if exposed:
+        lines += [
+            '**Most exposed own king**',
+            '',
+            'Quiet leaves with low own king safety, weighted by reach and shortfall below the median.',
+            '',
+            *table(
+                ['Line', 'Chapter source', reach_hdr, 'King safety', 'Piece activity'],
+                leaf_rows(exposed, 'king_safety'),
+            ),
+        ]
+    if safest:
+        lines += [
+            '**Safest own king**',
+            '',
+            'Quiet leaves on the calm side of this chapter, contrasting with the exposed-king branches above.',
+            '',
+            *table(
+                ['Line', 'Chapter source', reach_hdr, 'King safety', 'Piece activity'],
+                leaf_rows(safest, 'king_safety'),
+            ),
+        ]
+    if passive:
+        lines += [
+            '**Lowest piece activity**',
+            '',
+            'Quiet leaves with low net piece activity, weighted by reach and shortfall below the median.',
+            '',
+            *table(
+                ['Line', 'Chapter source', reach_hdr, 'Piece activity', 'King safety'],
+                leaf_rows(passive, 'piece_activity'),
+            ),
+        ]
+    lines += ['</details>', '']
+    return lines
+
+
+def _hce_factor_table(hce_scope: JsonObject, color: str, show_delta: bool) -> list[str]:
+    factors = hce_scope.get('factors') or {}
+    headers = [
+        'Factor',
+        'Net mean',
+        'You / Opp',
+        '80% range (P10 to P90)',
+        'Spread (SD)',
+        *([f'Δ vs {color.title()} avg'] if show_delta else []),
+    ]
+    rows: list[list[Cell]] = []
+    for key, label, _, side_split in HCE_FACTORS:
+        item = factors.get(key) or {}
+        net = item.get('net') or {}
+        if side_split:
+            own = item.get('own') or {}
+            opp = item.get('opponent') or {}
+            if key in ('king_safety', 'piece_activity'):
+                side_cell = (
+                    f'You {_hce_val(own.get("mean"))} ({_hce_range(own)})<br>'
+                    f'Opp {_hce_val(opp.get("mean"))} ({_hce_range(opp)})'
+                )
+            else:
+                side_cell = f'You {_hce_val(own.get("mean"))} · Opp {_hce_val(opp.get("mean"))}'
+        else:
+            side_cell = 'total only'
+        row: list[Cell] = [
+            label,
+            _hce_val(net.get('mean')),
+            side_cell,
+            _hce_range(net),
+            _hce_val(net.get('sd'), signed=False),
+        ]
+        if show_delta:
+            row.append(_hce_val(item.get('delta_vs_overall')))
+        rows.append(row)
+    return table(headers, rows)
+
+
+def _hce_chapter_table(bundle: Bundle, refs: Chapters) -> list[str]:
+    hce_scopes = scope_by_id(bundle.get('hce'))
+    chapters = bundle['report'].get('chapters', [])
+    if not chapters:
+        return []
+    headers = [
+        'Chapter',
+        'Quiet leaves',
+        *[label for _, label, _, _ in HCE_FACTORS],
+    ]
+
+    def factor_cell(item: JsonObject | None, key: str, side_split: bool) -> str:
+        if not item:
+            return 'unavailable'
+        net = item.get('net') or {}
+        if net.get('mean') is None:
+            return 'unavailable'
+        parts = [_hce_val(net.get('mean'))]
+        if side_split:
+            own = item.get('own') or {}
+            opp = item.get('opponent') or {}
+            parts.append(f'You {_hce_val(own.get("mean"))} · Opp {_hce_val(opp.get("mean"))}')
+        if key in ('king_safety', 'piece_activity') or not side_split:
+            parts.append(f'80%: {_hce_range(net)}')
+        return '<br>'.join(parts)
+
+    rows: list[list[Cell]] = []
+    for ch in chapters:
+        cid = ch['id']
+        sc = hce_scopes.get(cid) or {}
+        if sc.get('status') != Status.RESOLVED:
+            rows.append([refs.label(cid, True, code=True), 'unavailable', *(['unavailable'] * len(HCE_FACTORS))])
+            continue
+        factors = sc.get('factors') or {}
+        rows.append(
+            [
+                refs.label(cid, True, code=True),
+                percentage(sc.get('quiet_coverage')),
+                *[factor_cell(factors.get(key), key, side_split) for key, _, _, side_split in HCE_FACTORS],
+            ]
+        )
+    return table(headers, rows)
+
+
+def hce_profile_section(
+    bundle: Bundle,
+    refs: Chapters,
+    scope: JsonObject,
+    scope_id: str,
+) -> list[str]:
+    """Stockfish 16 static HCE positional profile where preparation ends, for overall or one chapter."""
+    if not hce_resolved(bundle):
+        return []
+    hce_scopes = scope_by_id(bundle.get('hce'))
+    hce_scope = hce_scopes.get(scope_id) or {}
+    if hce_scope.get('status') != Status.RESOLVED:
+        return []
+    color = bundle['report']['color']
+    cov_sentence = _hce_coverage_sentence(hce_scope, scope_id)
+    text: list[str] = []
+    if scope_id == 'overall':
+        text += [f'<a id="{color}-hce"></a>', '']
+    text += [
+        '**Positional profile where preparation ends (Stockfish 16 HCE)**',
+        '',
+        'Stockfish 16 static classical evaluation at the first quiet non-terminal board at least 6 plies down each '
+        'leaf\'s Lichess engine PV (falling back to quiet leaves without a PV), phase-blended in pawns from your '
+        f'side. Positive values favor you; Piece activity combines Mobility with Knights, Bishops, Rooks and Queens. '
+        f'{cov_sentence} {about("hce")}.',
+        '',
+        *_hce_factor_table(hce_scope, color, show_delta=scope_id != 'overall'),
+    ]
+    if scope_id == 'overall':
+        ch_table = _hce_chapter_table(bundle, refs)
+        if ch_table:
+            text += [
+                '**Chapter positional profiles**',
+                '',
+                'Reach-weighted quiet-leaf averages by chapter. Each side-split cell shows net mean with your and '
+                'your opponent\'s averages underneath; King safety, Piece activity and Material & PSQT also show '
+                'the middle 80% net range (P10 to P90).',
+                '',
+                *ch_table,
+            ]
+    text += _hce_extremes_details(hce_scope, scope, refs, scope_id)
+    return text
+
+
 def engine_missing(bundles: Sequence[Bundle]) -> bool:
     """Whether an engine analysis ran but found no evaluations; reports say so once per page."""
     return any(b.get('engine') is not None and not engine_resolved(b) for b in bundles)
@@ -1214,10 +1478,12 @@ def engine_section(
     """The engine's view of one scope: the whole color, or on a chapter page that chapter. Without evaluations a
     chapter page says so in place of the section; the full report says it once near the top."""
     engine = bundle.get('engine')
-    if engine is None:
+    has_engine = engine_resolved(bundle)
+    has_hce = hce_resolved(bundle)
+    if engine is None and not has_hce:
         return []
     heading = section(f'{level} Engine view', anchor)
-    if not engine_resolved(bundle):
+    if not has_engine and not has_hce:
         return [*heading, NO_EVALUATIONS, ''] if scope_id != 'overall' else []
     refs = refs.for_scope(scope_id)
     vulnerabilities = bundle.get('vulnerabilities', {})
@@ -1226,6 +1492,11 @@ def engine_section(
         if scope_id == 'overall'
         else scope_by_id(vulnerabilities, 'chapters').get(scope_id)
     ) or {}
+    if not has_engine:
+        hce_block = hce_profile_section(bundle, refs, scope, scope_id)
+        if not hce_block:
+            return [*heading, NO_EVALUATIONS, ''] if scope_id != 'overall' else []
+        return [*heading, NO_EVALUATIONS, '', *hce_block]
     text = [
         *heading,
         'Stockfish evaluations from the Lichess evaluation export, converted to your expected score with the Lichess '
@@ -1236,6 +1507,8 @@ def engine_section(
     sentence = engine_exits_sentence(scope_by_id(engine).get(scope_id, {}).get('exits', {}))
     if sentence:
         text += [sentence, '']
+    if scope_id != 'overall':
+        text += hce_profile_section(bundle, refs, scope, scope_id)
     moves = scope.get('all_signed_rows', [])
     own = sorted(
         (
@@ -1342,6 +1615,8 @@ def engine_section(
     notations = scope_by_id(engine).get(scope_id, {}).get('notations') or {}
     if notations.get('items'):
         text += _move_notations_section(notations, scope, refs, top)
+    if scope_id == 'overall':
+        text += hce_profile_section(bundle, refs, scope, scope_id)
     return text
 
 

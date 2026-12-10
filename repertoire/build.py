@@ -26,6 +26,7 @@ from . import (
     engine,
     evals,
     fetch,
+    hce,
     openings,
     position_correlations,
     preparation,
@@ -53,11 +54,12 @@ from .session import (
 
 # Comparisons never affect the repertoire's own analyses; only their own step depends on this code.
 COMPARISON_CODE = ('compare.py', 'alternatives.py')
-FAMILIES = ('vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine')
+FAMILIES = ('vulnerabilities', 'preparation', 'character', 'ratings', 'openings', 'insights', 'engine', 'hce')
 DEPENDENCIES = {
     'ratings': ('preparation',),
     'insights': ('preparation', 'character', 'vulnerabilities', 'openings'),
     'engine': ('preparation', 'vulnerabilities'),
+    'hce': ('preparation',),
 }
 MODULES = dict(
     vulnerabilities=vulnerabilities,
@@ -67,6 +69,7 @@ MODULES = dict(
     openings=openings,
     insights=report_insights,
     engine=engine,
+    hce=hce,
 )
 # Only auto-parallelize when total source PGN size justifies spawning worker processes.
 _AUTO_PARALLEL_MIN_BYTES = 4096
@@ -90,10 +93,12 @@ def _resolve_workers(workers: int | None, pgns: Sequence[str | Path]) -> int:
     return default_workers()
 
 
-def _init_worker(evals_store: str, evals_export: str, evals_index: str) -> None:
+def _init_worker(evals_store: str, evals_export: str, evals_index: str, hce_store: str, hce_stockfish_dir: str) -> None:
     evals.STORE = Path(evals_store)
     evals.EXPORT = Path(evals_export)
     evals.INDEX = Path(evals_index)
+    hce.STORE = Path(hce_store)
+    hce.STOCKFISH_DIR = Path(hce_stockfish_dir)
     activate_worker_session(max_cached_json_bytes=_WORKER_JSON_CACHE_LIMIT)
 
 
@@ -106,6 +111,9 @@ def _execute_task(task: tuple[Any, ...]) -> Any:
         return evals.sync_reports(
             [Path(p) for p in paths_str], cache, export_path=Path(source_file_str), rebuild_stale_index=False
         )
+    if kind == 'hce_sync':
+        _, paths_str, stockfish_str = task
+        return hce.sync_reports([Path(p) for p in paths_str], stockfish=Path(stockfish_str) if stockfish_str else None)
     if kind == 'family':
         _, family, path_str, cache = task
         path = Path(path_str)
@@ -157,6 +165,7 @@ class _StepSpec:
     task: tuple[Any, ...]
     optional: bool = False
     is_evals_import: bool = False
+    is_hce_sync: bool = False
 
 
 # File hashes for the current build run, keyed by path, size and modification time. One build
@@ -326,6 +335,8 @@ def _run_parallel_dag(
         old = runner.state['steps'].get(spec.name, {})
         if spec.is_evals_import:
             return old.get('inputs') == current and evals.STORE.is_file()
+        if spec.is_hce_sync:
+            return not runner.force and old.get('inputs') == current and hce.STORE.is_file()
         output_hashes = file_inputs(spec.outputs)
         return (
             not runner.force
@@ -336,7 +347,7 @@ def _run_parallel_dag(
         )
 
     def prepare_step(spec: _StepSpec) -> None:
-        if spec.is_evals_import:
+        if spec.is_evals_import or spec.is_hce_sync:
             return
         print(f'Building {spec.name}', flush=True)
         if spec.name in runner.state['steps']:
@@ -352,6 +363,17 @@ def _run_parallel_dag(
                 forget([evals.STORE])
                 seconds = time.perf_counter() - started
                 updated_inputs = dict(current, files=file_inputs([*score_paths, evals.STORE]))
+                runner.state['steps'][spec.name] = dict(inputs=updated_inputs, outputs={}, cache={})
+                write_json(runner.path, runner.state, cache=False)
+                runner.timings.append(dict(step=spec.name, status=extra['status'], seconds=seconds))
+                print(f'{spec.name}: {extra["status"]} in {seconds:.2f}s', flush=True)
+            return
+        if spec.is_hce_sync:
+            if extra['status'] in ('built', 'reused'):
+                forget([hce.STORE])
+                seconds = time.perf_counter() - started
+                prep_paths = [p.with_suffix('.preparation.json') for p in score_paths]
+                updated_inputs = dict(current, files=file_inputs([*prep_paths, evals.STORE, hce.STORE]))
                 runner.state['steps'][spec.name] = dict(inputs=updated_inputs, outputs={}, cache={})
                 write_json(runner.path, runner.state, cache=False)
                 runner.timings.append(dict(step=spec.name, status=extra['status'], seconds=seconds))
@@ -419,7 +441,13 @@ def _run_parallel_dag(
                     pool = ProcessPoolExecutor(
                         max_workers=workers,
                         initializer=_init_worker,
-                        initargs=(str(evals.STORE), str(evals.EXPORT), str(evals.INDEX)),
+                        initargs=(
+                            str(evals.STORE),
+                            str(evals.EXPORT),
+                            str(evals.INDEX),
+                            str(hce.STORE),
+                            str(hce.STOCKFISH_DIR),
+                        ),
                     )
 
                 slots = workers - len(in_flight)
@@ -472,6 +500,8 @@ def build(
     comparisons: str | Path | None = None,
     import_evals: bool = True,
     evals_export: str | Path | None = None,
+    sync_hce: bool = True,
+    stockfish: str | Path | None = None,
     workers: int | None = None,
 ) -> JsonObject:
     started = time.perf_counter()
@@ -499,6 +529,8 @@ def build(
             force=force,
             import_evals=import_evals,
             evals_export=evals_export,
+            sync_hce=sync_hce,
+            stockfish=stockfish,
             workers=effective_workers,
             started=started,
         )
@@ -519,6 +551,8 @@ def _build_offline(
     force: bool,
     import_evals: bool,
     evals_export: str | Path | None,
+    sync_hce: bool,
+    stockfish: str | Path | None,
     workers: int,
     started: float,
 ) -> JsonObject:
@@ -543,6 +577,7 @@ def _build_offline(
     results: list[Path] = []
     if workers > 1:
         source_file = evals.resolve_source(evals_export, rebuild_stale_index=True) if import_evals else None
+        hce_binary = hce.resolve_binary(stockfish) if sync_hce else None
         specs: list[_StepSpec] = []
         for color, pgn, config, path in zip(
             ('white', 'black'), (white_pgn, black_pgn), (white_config, black_config), paths
@@ -596,12 +631,38 @@ def _build_offline(
                     is_evals_import=True,
                 )
             )
+        if hce_binary is not None:
+            hce_exe, hce_engine_id = hce_binary
+            prep_paths = [p.with_suffix('.preparation.json') for p in paths]
+            hce_sync_deps = ['white.preparation', 'black.preparation']
+            if source_file is not None:
+                hce_sync_deps.append('evals.import')
+            specs.append(
+                _StepSpec(
+                    name='hce.sync',
+                    deps=tuple(hce_sync_deps),
+                    priority=4,
+                    inputs=cast(
+                        Callable[[], JsonObject],
+                        lambda hce_exe=hce_exe, hce_engine_id=hce_engine_id, prep_paths=prep_paths: dict(
+                            code=file_inputs([package / 'hce.py']),
+                            files=file_inputs([*prep_paths, evals.STORE, hce.STORE]),
+                            engine_id=hce_engine_id,
+                            binary=str(hce_exe.resolve()),
+                        ),
+                    ),
+                    outputs=[],
+                    task=('hce_sync', [str(p) for p in paths], str(hce_exe)),
+                    is_hce_sync=True,
+                )
+            )
         family_priorities = dict(
             openings=2,
             vulnerabilities=3,
             character=3,
             preparation=3,
             ratings=4,
+            hce=5,
             engine=6,
             insights=6,
         )
@@ -614,6 +675,12 @@ def _build_offline(
                     required.append(evals.STORE)
                     if source_file is not None:
                         deps.append('evals.import')
+                if family == 'hce':
+                    required.extend((evals.STORE, hce.STORE))
+                    if source_file is not None:
+                        deps.append('evals.import')
+                    if hce_binary is not None:
+                        deps.append('hce.sync')
                 specs.append(
                     _StepSpec(
                         name=f'{color}.{family}',
@@ -795,11 +862,38 @@ def _build_offline(
                         runner.timings.append(dict(step='evals.import', status=sync['status'], seconds=seconds))
                         print(f'evals.import: {sync["status"]} in {seconds:.2f}s', flush=True)
             for family in FAMILIES:
+                if family == 'hce' and sync_hce and (hce_binary := hce.resolve_binary(stockfish)) is not None:
+                    hce_exe, hce_engine_id = hce_binary
+                    hce_started = time.perf_counter()
+                    prep_paths = [p.with_suffix('.preparation.json') for p in paths]
+                    hce_inputs = dict(
+                        code=file_inputs([package / 'hce.py']),
+                        files=file_inputs([*prep_paths, evals.STORE, hce.STORE]),
+                        engine_id=hce_engine_id,
+                        binary=str(hce_exe.resolve()),
+                    )
+                    old_hce = runner.state['steps'].get('hce.sync', {})
+                    if not runner.force and old_hce.get('inputs') == hce_inputs and hce.STORE.is_file():
+                        seconds = time.perf_counter() - hce_started
+                        runner.timings.append(dict(step='hce.sync', status='reused', seconds=seconds))
+                        print(f'Reusing hce.sync\nhce.sync: reused in {seconds:.2f}s', flush=True)
+                    else:
+                        sync = hce.sync_reports(paths, stockfish=hce_exe)
+                        if sync['status'] in ('built', 'reused'):
+                            forget([hce.STORE])
+                            seconds = time.perf_counter() - hce_started
+                            updated_inputs = dict(hce_inputs, files=file_inputs([*prep_paths, evals.STORE, hce.STORE]))
+                            runner.state['steps']['hce.sync'] = dict(inputs=updated_inputs, outputs={}, cache={})
+                            write_json(runner.path, runner.state, cache=False)
+                            runner.timings.append(dict(step='hce.sync', status=sync['status'], seconds=seconds))
+                            print(f'hce.sync: {sync["status"]} in {seconds:.2f}s', flush=True)
                 for path in paths:
                     required = [path] + [path.with_suffix(f'.{name}.json') for name in DEPENDENCIES.get(family, ())]
                     if family == 'engine':
                         # A new import changes the evaluations the engine view reads.
                         required.append(evals.STORE)
+                    if family == 'hce':
+                        required.extend((evals.STORE, hce.STORE))
 
                     def analyze(path: Path = path, family: str = family) -> None:
                         value = MODULES[family].analyze(path, cache)
@@ -1015,6 +1109,17 @@ def main() -> None:
         help=f'Lichess evaluation export file to import from (default: {evals.EXPORT} when present)',
     )
     parser.add_argument(
+        '--no-hce',
+        action='store_true',
+        help='Skip Stockfish 16 classical HCE evaluation sync for quiet leaves',
+    )
+    parser.add_argument(
+        '--stockfish',
+        type=Path,
+        default=None,
+        help=f'Path to Stockfish 16 binary for classical HCE (default: ${hce.ENV_BINARY} or {hce.STOCKFISH_DIR})',
+    )
+    parser.add_argument(
         '--workers',
         type=int,
         default=None,
@@ -1034,6 +1139,7 @@ def main() -> None:
     sources, folder, no_export = options.pop('sources'), options.pop('studies'), options.pop('no_export')
     dry_run = options.pop('dry_run')
     options['import_evals'] = not options.pop('no_evals_import')
+    options['sync_hce'] = not options.pop('no_hce')
     options.pop('token_file')
     for color in ('white', 'black'):
         options[f'{color}_config'] = scoring.config_path(color, options[f'{color}_config'])

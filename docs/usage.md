@@ -41,7 +41,7 @@ Everything runs through `uv run repertoire <command>`. Add `--help` to any comma
 | `report` | Render the Markdown reports from saved results, offline. |
 | `changes` | Show or re-render the most recent build change report. |
 | `score` | Inspect or score one repertoire PGN. |
-| `vulnerabilities`, `preparation`, `character`, `ratings`, `openings`, `insights`, `engine`, `correlations`, `rating-correlations` | Run one analysis stage from saved results. See [Running single stages](#running-single-stages). |
+| `vulnerabilities`, `preparation`, `character`, `ratings`, `openings`, `insights`, `engine`, `hce`, `correlations`, `rating-correlations` | Run one analysis stage from saved results. See [Running single stages](#running-single-stages). |
 
 ## Building the reports
 
@@ -84,6 +84,8 @@ Useful options:
 - `--no-export` builds from the last export but still fetches missing tables.
 - `--no-evals-import` skips the automatic scan of `.cache/evals/lichess_db_eval.jsonl.zst` (useful for quick iteration after small study edits).
 - `--evals-export` chooses a Lichess evaluation export file in another location.
+- `--no-hce` skips Stockfish 16 classical HCE evaluation sync for quiet leaves.
+- `--stockfish` chooses a Stockfish 16 binary in another location (defaults to `STOCKFISH16_PATH` or `.cache/stockfish/`).
 - `--force` reruns every stage. It uses the cached tables and stored evaluations without refreshing Lichess statistics or rescanning already-searched positions in the same evaluation export.
 - `--sources` and `--studies` choose a different study list and export folder.
 - `--white-config` and `--black-config` choose different [configuration](#configuration) files.
@@ -349,6 +351,7 @@ These read saved scores and the cache and refresh the reports when they finish. 
 | `openings` | `<color>.openings.json` | |
 | `insights` | `<color>.insights.json` | Needs preparation, character, vulnerabilities and openings. |
 | `engine` | `<color>.engine.json` | Needs vulnerabilities and preparation; reads the [evaluation store](#engine-evaluations). |
+| `hce` | `<color>.hce.json` | Needs preparation; syncs and reads Stockfish 16 static HCE profiles in `.cache/evals/hce.sqlite` (`--stockfish`, `--no-sync`). |
 | `budget` | `<color>.budget.json` | Also writes the trimmed PGN in `reports/trimmed/`. `--budget N` overrides `move_budget`, `--chapter-order` overrides `chapter_order`, and `--notations` / `--no-notations` toggles engine move NAGs on the trimmed PGN. |
 | `correlations` | `prepared-depth-gain-correlation.json` | Needs vulnerabilities. |
 | `rating-correlations` | `opponent-rating-score-correlation.json` | Needs ratings and vulnerabilities. Also writes `reports/comparisons/opponent-rating-score.md`. |
